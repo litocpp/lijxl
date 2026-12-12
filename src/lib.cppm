@@ -59,7 +59,7 @@ enum class ExtraChannelType
 struct ExtraChannelInfo {
     ExtraChannelType type { ExtraChannelType::Alpha };
     u8               bits_per_sample { 8 }, dim_shift {};
-    // Source association. Decoded pixels use straight alpha.
+    // Source association. Integer pixels use straight alpha.
     bool                                   alpha_premultiplied {};
     array<f32, 4>                          spot_color {};
     u32                                    cfa_channel {};
@@ -84,6 +84,19 @@ struct DecodedFrame {
     ::alloc::vec::Vec<ExtraPlane, SharedAllocator> extra_planes;
 };
 
+// Oriented, interleaved color samples followed by all extra channels in codestream order.
+// Values are not clipped or unpremultiplied. Integer samples are scaled by their source maximum.
+struct FloatFrame {
+    FrameInfo                               info;
+    u32                                     width {}, height {};
+    usize                                   channels {};
+    ::alloc::vec::Vec<f32, SharedAllocator> samples;
+};
+
+struct PreviewInfo {
+    u32 width {}, height {};
+};
+
 struct Header {
     // Dimensions match the displayed pixels after applying source_orientation.
     u32              width {}, height {};
@@ -93,9 +106,10 @@ struct Header {
     u8               source_orientation { 1 };
     TransferFunction transfer_function { TransferFunction::Srgb };
     // For Gamma the encoding exponent is gamma / 10,000,000. Zero otherwise.
-    u32               gamma {};
-    Option<Animation> animation {};
-    Option<usize>     alpha_channel {};
+    u32                 gamma {};
+    Option<Animation>   animation {};
+    Option<usize>       alpha_channel {};
+    Option<PreviewInfo> preview {};
 
     auto coded_width() const noexcept -> u32 { return source_orientation > u8(4) ? height : width; }
     auto coded_height() const noexcept -> u32 {
@@ -130,7 +144,7 @@ struct DecodeLimits {
     usize max_output_bytes { 256 * 1024 * 1024 };
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_icc_bytes { 16 * 1024 * 1024 };
-    usize max_frames { 65536 }; // Includes hidden reference and DC frames.
+    usize max_frames { 65536 }; // Includes the preview, hidden reference and DC frames.
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
@@ -185,9 +199,13 @@ public:
     auto extra_channels() const& noexcept [[clang::lifetimebound]] -> slice<ExtraChannelInfo>;
     auto extra_channels() const&& -> slice<ExtraChannelInfo> = delete;
 
+    // Returns the oriented preview once. Reading the main image skips an unread preview.
+    auto preview(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
     // Returns an owned, oriented canvas. None marks the end of one playthrough.
     // A frame error stops decoding. Metadata stays available until the decoder is consumed.
     auto next_frame(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
+    // Advances the same timeline as next_frame and preserves the source alpha association.
+    auto next_frame_f32(SharedAllocator output = {}) & -> JxlResult<Option<FloatFrame>>;
     // Consumes the decoder and returns the next displayed frame with the global metadata.
     auto decode(SharedAllocator output = {}) && -> JxlResult<Image>;
 };

@@ -24,7 +24,7 @@ auto collect_colors(slice<Plane>    planes,
     const auto  width    = header.coded_width().to_primitive(),
                 height   = header.coded_height().to_primitive();
     const auto  count    = usize(width) * usize(height);
-    const auto  colors   = header.grayscale && ! metadata.xyb ? usize(1) : usize(3);
+    const auto  colors   = usize(frame.color_planes());
     if (planes.len() != colors + metadata.extra.len()) return Err(Error::InvalidData());
     for (usize c {}; c < colors; ++c) {
         const auto layout = color_layout(frame, c);
@@ -58,7 +58,7 @@ auto collect_colors(slice<Plane>    planes,
         } else {
             for (usize c {}; c < usize(3); ++c)
                 values[i][c] =
-                    static_cast<float>(planes[header.grayscale ? usize() : c].samples[i]) * scale;
+                    static_cast<float>(planes[colors == usize(1) ? usize() : c].samples[i]) * scale;
         }
     }
     return Ok(rstd::move(values));

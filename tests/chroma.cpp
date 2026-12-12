@@ -75,3 +75,23 @@ TEST(JxlChroma, ExpandsSignedModularChromaBeforeRgbConversion) {
     auto           image    = lijxl::decode(input).unwrap();
     EXPECT_EQ(image.pixels.bytes(), expected);
 }
+
+TEST(JxlChroma, ReadsThreeYCbCrPlanesForGrayscaleOutput) {
+    constexpr auto stream444 = "\xff\x0a\x10\x00\x08\x80\xa0\xb8\x11\x48\x80\x40\x00\x00\x9c\x00"
+                               "\x4b\x18\x8b\x0d\x42\x0a\x06\x63\x0c\xb5\xaa\xfe\xff\xa7\x77\x64"
+                               "\x91\x45\x16\x59\x64\xa9\x90\x0a\xa9\x90\x0a\xa9\x18\xa8\x6c\x54"
+                               "\x36\x2a\x1b\x95\x8d\xca\x46"_bytes;
+    auto           image444  = lijxl::decode(stream444).unwrap();
+    EXPECT_TRUE(image444.header.grayscale);
+    EXPECT_TRUE(image444.pixels.format() == licolor::PixelFormat::Gray8);
+    EXPECT_EQ(image444.pixels.bytes(),
+              "\x9c\xa1\xac\xac\xb1\xa6\xa6\xb1\xbb\xbb\xac\xb6\xb6\xc0\xcb"_bytes);
+    constexpr auto stream420 = "\xff\x0a\x10\x00\x08\x80\xa0\xb8\x11\x48\x82\x40\x00\x00\x78\x00"
+                               "\x4b\x18\x8b\x0d\x42\x0a\x06\x63\x0c\xb5\xaa\xfe\xff\xa7\x77\x64"
+                               "\x91\xa5\x42\x2a\xa4\x42\x2a\xa4\x62\xa0\xb2\x51\xd9\x08"_bytes;
+    auto           image420  = lijxl::decode(stream420).unwrap();
+    EXPECT_TRUE(image420.header.grayscale);
+    EXPECT_TRUE(image420.pixels.format() == licolor::PixelFormat::Gray8);
+    EXPECT_EQ(image420.pixels.bytes(),
+              "\x9c\x9e\xa2\xa5\xab\x9e\x9f\xa4\xaa\xae\x9f\xa3\xa7\xad\xb5"_bytes);
+}

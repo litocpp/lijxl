@@ -11,7 +11,7 @@ archive = "lijxl"
 sources = [
   "src/lib.cppm", "src/common.cppm", "src/entropy.cppm", "src/icc.cppm", "src/predict.cppm",
   "src/planes.cppm", "src/squeeze.cppm", "src/palette.cppm", "src/transforms.cppm",
-  "src/channels.cppm", "src/compose.cppm", "src/splines.cppm", "src/filter.cppm",
+  "src/channels.cppm", "src/compose.cppm", "src/splines.cppm", "src/noise.cppm", "src/filter.cppm",
   "src/output.cppm", "src/render.cppm", "src/streams.cppm",
   "src/dct.cppm", "src/inverse.cppm", "src/quant.cppm", "src/hf.cppm", "src/lf.cppm", "src/vardct.cpp",
   "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
@@ -22,7 +22,8 @@ name = "lijxl-tests"
 sources = [
   "tests/main.cpp", "tests/jxl.cpp", "tests/format.cpp", "tests/icc.cpp",
   "tests/animation.cpp", "tests/compose.cpp", "tests/chroma.cpp", "tests/channels.cpp",
-  "tests/splines.cpp", "tests/groups.cpp", "tests/squeeze.cpp", "tests/palette.cpp", "tests/vardct.cpp",
+  "tests/splines.cpp", "tests/noise.cpp", "tests/preview.cpp",
+  "tests/groups.cpp", "tests/squeeze.cpp", "tests/palette.cpp", "tests/vardct.cpp",
 ]
 
 [profile.base]
@@ -32,7 +33,7 @@ rtti = false
 
 [dependencies]
 rstd-std = { version = "0.1.18", pub = true }
-licolor = { version = "0.1.4", pub = true }
+licolor = { version = "0.1.5", pub = true }
 licompto = { version = "0.1.2" }
 
 [dev-dependencies]

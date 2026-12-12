@@ -92,6 +92,28 @@ TEST(JxlAnimation, CompositesBeforeOrientationAndDisplaysZeroDurationFinalFrame)
     EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
 }
 
+TEST(JxlAnimation, SharesTimelineAndOrientationAcrossOutputFormats) {
+    auto decoder = lijxl::Decoder::open(rotate).unwrap();
+    auto first   = decoder.next_frame_f32().unwrap().unwrap();
+    auto second  = decoder.next_frame().unwrap().unwrap();
+    auto last    = decoder.next_frame_f32().unwrap().unwrap();
+    EXPECT_EQ(first.width, 2_u32);
+    EXPECT_EQ(first.height, 4_u32);
+    EXPECT_EQ(first.channels, 4_usize);
+    EXPECT_EQ(first.info.duration, 3_u32);
+    EXPECT_EQ(second.pixels.bytes(), rotated_pixels.subslice(32_usize, 32_usize));
+    EXPECT_TRUE(last.info.is_last);
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    ASSERT_EQ(first.samples.len(), 32_usize);
+    ASSERT_EQ(last.samples.len(), 32_usize);
+    for (usize i {}; i < first.samples.len(); ++i) {
+        EXPECT_EQ((first.samples[i] * f32(255.f)).round_ties_even().as_cast<u8>(),
+                  rotated_pixels[i]);
+        EXPECT_EQ((last.samples[i] * f32(255.f)).round_ties_even().as_cast<u8>(),
+                  rotated_pixels[i + 64_usize]);
+    }
+}
+
 TEST(JxlAnimation, CountsHiddenFramesAndStopsAfterAnError) {
     auto decoder = lijxl::Decoder::open(timeline, { .max_frames = 2_usize }).unwrap();
     ASSERT_TRUE(decoder.next_frame().unwrap().is_some());

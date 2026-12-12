@@ -204,5 +204,7 @@ TEST(JxlVarDct, ReportsAndAppliesBt709) {
     EXPECT_TRUE(image.header.transfer_function == lijxl::TransferFunction::Bt709);
     auto curve = image.header.transfer_curve().unwrap();
     EXPECT_TRUE((curve.encode(f64(.01)) - f64(.045)).abs() < f64(1e-10));
+    EXPECT_EQ(curve.encode(f64(-.125)), f64(-.5625));
+    EXPECT_EQ(curve.decode(f64(-.5625)), f64(-.125));
     EXPECT_EQ(image.pixels.bytes(), "\x31\x64\xb4"_bytes);
 }

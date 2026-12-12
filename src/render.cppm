@@ -7,6 +7,7 @@ import :filter;
 import :compose;
 import :channels;
 import :splines;
+import :noise;
 import :output;
 import :predict;
 
@@ -54,8 +55,11 @@ auto undo_opsin(mut_ref<FilterPixel[]> pixels, const Metadata& metadata) -> JxlR
 
 auto read_features(Bits& bits, const Frame& frame, FrameTarget& target, Workspace& work)
     -> JxlResult<empty> {
+    target.base_x = 0;
+    target.base_b = 1;
     if (frame.patches) rstd_try(read_patches(bits, frame, target, work));
     if (frame.splines) rstd_try(read_splines(bits, frame, target, work));
+    if (frame.noise) target.noise = rstd_try(read_noise(bits));
     return Ok(empty {});
 }
 
@@ -165,6 +169,7 @@ auto render(Buffer<FilterPixel> colors,
     if (frame.patches) rstd_try(apply_patches(image, frame, target, work));
     if (frame.splines) rstd_try(apply_splines(image, target, work));
     rstd_try(expand_surface(image, frame, work));
+    if (frame.noise) rstd_try(apply_noise(image, frame, target, work));
     if (frame.dc_level) {
         target.pyramid[usize(frame.dc_level - 1)] = rstd::move(image.colors);
         return Ok(empty {});

@@ -283,9 +283,15 @@ struct Spline {
     array<array<float, 32>, 4> dct {};
 };
 
+struct NoiseParams {
+    array<float, 8> lut {};
+};
+
 struct FrameTarget {
     Buffer<Spline>                splines;
-    float                         spline_x {}, spline_b { 1 };
+    float                         base_x {}, base_b { 1 };
+    NoiseParams                   noise {};
+    unsigned                      visible_index {}, hidden_index {};
     licolor::PixelViewMut         output {};
     array<Buffer<FilterPixel>, 4> pyramid {};
     array<Surface, 4>             references {};
@@ -303,7 +309,7 @@ struct Frame {
     Blend             blend {};
     Buffer<Blend>     extra_blend;
     Buffer<unsigned>  extra_shifts;
-    bool              patches {}, splines {}, reference_only {}, save_before {};
+    bool              patches {}, splines {}, noise {}, reference_only {}, save_before {};
     unsigned          save_as {};
     FrameInfo         info {};
     Metadata          metadata;
@@ -315,6 +321,9 @@ struct Frame {
     LoopFilter        filter;
     Buffer<slice<u8>> sections;
 
+    auto color_planes() const -> unsigned {
+        return metadata.header.grayscale && ! metadata.xyb && ! ycbcr ? 1u : 3u;
+    }
     auto can_reference() const -> bool {
         return ! info.is_last && ! dc_level && (info.duration == u32() || save_as != 0);
     }
@@ -338,7 +347,8 @@ auto color_error(licolor::icc::Error error) -> Error {
 }
 
 auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata>;
-auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame>;
+auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
+    -> JxlResult<Frame>;
 auto decode_vardct(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
 auto decode_modular(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
 } // namespace lijxl

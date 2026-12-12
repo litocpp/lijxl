@@ -90,6 +90,17 @@ TEST(JxlCompose, BlendsCroppedFramesUsingSeparateColorAndAlphaReferences) {
     EXPECT_TRUE(matches_frames(premul, premul_pixels, usize(6)));
 }
 
+TEST(JxlCompose, FloatFramesKeepSourceAlphaAssociation) {
+    auto decoder = lijxl::Decoder::open(premul).unwrap();
+    ASSERT_TRUE(decoder.extra_channels()[0_usize].alpha_premultiplied);
+    auto first = decoder.next_frame_f32().unwrap().unwrap();
+    ASSERT_EQ(first.channels, 2_usize);
+    EXPECT_TRUE((first.samples[0_usize] - f32(4.f / 255.f)).abs() < f32(1e-6f));
+    EXPECT_TRUE((first.samples[1_usize] - f32(72.f / 255.f)).abs() < f32(1e-6f));
+    auto second = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(second.pixels.bytes(), premul_pixels.subslice(6_usize, 6_usize));
+}
+
 TEST(JxlCompose, ReusesReferenceSlotsForAllBlendModesWithoutAlpha) {
     EXPECT_TRUE(matches_frames(modes, modes_pixels, usize(2)));
 }

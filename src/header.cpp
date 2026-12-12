@@ -51,9 +51,14 @@ struct Size {
     unsigned width, height;
 };
 
-auto read_size(Bits& bits) -> JxlResult<Size> {
+auto read_size(Bits& bits, bool preview = false) -> JxlResult<Size> {
     const auto small     = rstd_try(bits.read(1));
     auto       dimension = [&]() -> JxlResult<unsigned> {
+        if (preview) {
+            if (small)
+                return Ok(8u * rstd_try(bits.field({ 0, 16 }, { 0, 32 }, { 5, 1 }, { 9, 33 })));
+            return bits.field({ 6, 1 }, { 8, 65 }, { 10, 321 }, { 12, 1345 });
+        }
         if (small) return Ok((rstd_try(bits.read(5)) + 1) * 8);
         return bits.field(dimension_fields);
     };
@@ -134,7 +139,12 @@ auto read_image_fields(Bits& bits, ParsedMetadata& parsed, Workspace& work) -> J
         if (metadata.header.source_orientation > u8(4))
             rstd::mem::swap(metadata.header.width, metadata.header.height);
         if (rstd_try(bits.read(1))) rstd_try(read_size(bits));
-        if (rstd_try(bits.read(1))) return Err(Error::Unsupported()); // Preview.
+        if (rstd_try(bits.read(1))) {
+            auto size = rstd_try(read_size(bits, true));
+            if (metadata.header.source_orientation > u8(4))
+                rstd::mem::swap(size.width, size.height);
+            metadata.header.preview = Some(PreviewInfo { u32(size.width), u32(size.height) });
+        }
         if (rstd_try(bits.read(1)))
             metadata.header.animation = Some(rstd_try(read_animation(bits)));
     }
@@ -282,10 +292,11 @@ auto read_blend(Bits& bits, usize channels, bool partial) -> JxlResult<Blend> {
     return Ok(blend);
 }
 
-auto read_layer(Bits& bits, Frame& frame, Workspace& work) -> JxlResult<empty> {
+auto read_layer(Bits& bits, Frame& frame, Workspace& work, bool preview) -> JxlResult<empty> {
     const auto& header       = frame.metadata.header;
     const auto  canvas_width = frame.output_width, canvas_height = frame.output_height;
     if (rstd_try(bits.read(1))) {
+        if (preview) return Err(Error::InvalidData());
         constexpr Fields dimensions {
             Field { 8, 0 }, Field { 11, 256 }, Field { 14, 2304 }, Field { 30, 18688 }
         };
@@ -308,10 +319,13 @@ auto read_layer(Bits& bits, Frame& frame, Workspace& work) -> JxlResult<empty> {
     if (! frame.reference_only) {
         const auto channels = frame.metadata.extra.len();
         frame.blend         = rstd_try(read_blend(bits, channels, partial));
+        if (preview && frame.blend.mode) return Err(Error::InvalidData());
         if (channels != usize()) {
             frame.extra_blend = rstd_try(work.make<Blend>(channels));
-            for (auto& blend : frame.extra_blend)
+            for (auto& blend : frame.extra_blend) {
                 blend = rstd_try(read_blend(bits, channels, partial));
+                if (preview && blend.mode) return Err(Error::InvalidData());
+            }
         }
         if (header.animation.is_some()) {
             frame.info.duration =
@@ -325,7 +339,7 @@ auto read_layer(Bits& bits, Frame& frame, Workspace& work) -> JxlResult<empty> {
     }
     if (! frame.info.is_last) frame.save_as = rstd_try(bits.read(2));
     if (frame.reference_only || (frame.can_reference() && ! frame.blend.mode && ! partial))
-        frame.save_before = rstd_try(bits.read(1)) != 0;
+        frame.save_before = rstd_try(bits.read(1)) != 0 && ! preview;
     if (frame.reference_only && ! frame.save_before && partial) return Err(Error::InvalidData());
     return Ok(empty {});
 }
@@ -347,7 +361,8 @@ auto read_sampling(Bits& bits, Frame& frame, Workspace& work) -> JxlResult<empty
     return Ok(empty {});
 }
 
-auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame> {
+auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
+    -> JxlResult<Frame> {
     Frame frame;
     frame.metadata      = metadata;
     auto& header        = frame.metadata.header;
@@ -358,18 +373,19 @@ auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work) ->
         if (metadata.xyb) frame.x_multiplier = 0.8f;
         return Ok(rstd::move(frame));
     }
-    const auto type      = rstd_try(bits.read(2));
+    const auto type = rstd_try(bits.read(2));
+    if (preview && type != 0) return Err(Error::InvalidData());
     frame.reference_only = type == 2;
     frame.modular        = rstd_try(bits.read(1)) != 0;
     const auto flags     = rstd_try(read_varint(bits));
-    if (flags & ~rstd::uint64_t(128 | 32 | 16 | 2)) return Err(Error::Unsupported());
+    if (flags & ~rstd::uint64_t(128 | 32 | 16 | 2 | 1)) return Err(Error::Unsupported());
+    frame.noise   = (flags & 1) != 0;
     frame.splines = (flags & 16) != 0;
     frame.patches = (flags & 2) != 0;
     frame.use_dc  = (flags & 32) != 0;
     if (frame.use_dc && frame.modular) return Err(Error::InvalidData());
     frame.skip_smoothing = (flags & 128) != 0;
     frame.ycbcr          = ! metadata.xyb && rstd_try(bits.read(1));
-    if (frame.ycbcr && header.grayscale) return Err(Error::Unsupported());
     if (! frame.use_dc) rstd_try(read_sampling(bits, frame, work));
     unsigned dim = 256;
     if (frame.modular) {
@@ -390,7 +406,7 @@ auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work) ->
         frame.output_width  = ((frame.output_width - 1) >> (3 * frame.dc_level)) + 1;
         frame.output_height = ((frame.output_height - 1) >> (3 * frame.dc_level)) + 1;
     } else {
-        rstd_try(read_layer(bits, frame, work));
+        rstd_try(read_layer(bits, frame, work, preview));
     }
     if (usize(frame.output_width) > usize::MAX / usize(frame.output_height))
         return Err(Error::LimitExceeded());
@@ -413,7 +429,7 @@ auto Header::transfer_curve() const -> Option<licolor::TransferCurve> {
     case TransferFunction::Icc: return {};
     case TransferFunction::Srgb: return Some(Curve::srgb());
     case TransferFunction::Linear: return Some(Curve::linear());
-    case TransferFunction::Bt709: return Some(Curve::bt709());
+    case TransferFunction::Bt709: return Some(Curve::bt709_linear_extension());
     case TransferFunction::Gamma:
         if (gamma < u32((10000000u + 8191) / 8192) || gamma > u32(10000000u)) return {};
         return Curve::power(gamma.as_cast<f64>() / f64(10000000));
@@ -455,6 +471,8 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
         const auto space = profile->view().header().color_space;
         const auto expected =
             metadata.header.grayscale ? licolor::icc::gray_space : licolor::icc::rgb_space;
+        if (space != licolor::icc::rgb_space && space != licolor::icc::gray_space)
+            return Err(Error::Unsupported());
         if (space != expected) return Err(Error::InvalidData());
         parsed.profile = Some(profile.unwrap());
         if (metadata.xyb) metadata.header.transfer_function = TransferFunction::Linear;
@@ -463,8 +481,9 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
     return Ok(rstd::move(parsed));
 }
 
-auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame> {
-    auto frame     = rstd_try(read_frame_fields(bits, metadata, work));
+auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
+    -> JxlResult<Frame> {
+    auto frame     = rstd_try(read_frame_fields(bits, metadata, work, preview));
     frame.sections = rstd_try(read_sections(bits, frame.grid.section_count(), work));
     return Ok(rstd::move(frame));
 }

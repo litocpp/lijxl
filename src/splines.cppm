@@ -220,9 +220,7 @@ auto read_splines(Bits& bits, const Frame& frame, FrameTarget& target, Workspace
     const auto count = rstd_try(symbols.read(bits, 2));
     if (count >= remaining) return Err(Error::InvalidData());
     remaining -= count + 1;
-    target.splines  = rstd_try(work.make<Spline>(usize(count + 1)));
-    target.spline_x = 0;
-    target.spline_b = 1;
+    target.splines = rstd_try(work.make<Spline>(usize(count + 1)));
     Wide x = 0, y = 0;
     bool first = true;
     for (auto& spline : target.splines) {
@@ -252,8 +250,8 @@ auto apply_splines(Surface& image, FrameTarget& target, Workspace& work) -> JxlR
         if (spline.points.len() < usize(2)) continue;
         for (usize i {}; i < usize(32); ++i) {
             const auto y = spline.dct[usize(1)][i];
-            spline.dct[usize()][i] += target.spline_x * y;
-            spline.dct[usize(2)][i] += target.spline_b * y;
+            spline.dct[usize()][i] += target.base_x * y;
+            spline.dct[usize(2)][i] += target.base_b * y;
         }
         rstd_try(path.sample(spline.points.as_slice()));
         const auto length =

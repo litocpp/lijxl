@@ -176,8 +176,8 @@ auto read_raster(const Frame& frame, FrameTarget& target, Workspace& work)
     auto       quant    = rstd_try(Quantization::read(bits, weights));
     const auto contexts = rstd_try(BlockContexts::read(bits, work));
     const auto model    = rstd_try(Correlation::read(bits));
-    target.spline_x     = model.x;
-    target.spline_b     = model.b;
+    target.base_x       = model.x;
+    target.base_b       = model.b;
     auto       modular  = rstd_try(ModularImage::read(bits, frame, work));
     const bool single   = frame.sections.len() == usize(1);
     if (! single && (modular.has_samples || frame.metadata.extra.is_empty()))

@@ -96,7 +96,7 @@ struct ModularImage {
         const auto&  header = frame.metadata.header;
         const auto   width  = header.coded_width().to_primitive();
         const auto   height = header.coded_height().to_primitive();
-        const auto   colors = header.grayscale && ! frame.metadata.xyb ? 1u : 3u;
+        const auto   colors = frame.color_planes();
         const auto   extra  = static_cast<unsigned>(frame.metadata.extra.len().to_primitive());
         ModularImage image;
         if (rstd_try(bits.read(1))) {

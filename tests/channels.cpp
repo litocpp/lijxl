@@ -85,6 +85,21 @@ TEST(JxlChannels, InterleavesFirstAlphaAndPreservesOtherIndices) {
     EXPECT_EQ(frame.extra_planes[1_usize].pixels.bytes(), "\x73\x82\x91"_bytes);
 }
 
+TEST(JxlChannels, FloatOutputPreservesChannelOrderAndCountsEverySample) {
+    auto short_buffer =
+        lijxl::Decoder::open(alpha_second, { .max_output_bytes = 71_usize }).unwrap();
+    EXPECT_TRUE(short_buffer.next_frame_f32().unwrap_err().is_LimitExceeded());
+    EXPECT_TRUE(short_buffer.next_frame().unwrap_err().is_InvalidState());
+
+    auto decoder = lijxl::Decoder::open(alpha_second, { .max_output_bytes = 72_usize }).unwrap();
+    auto frame   = decoder.next_frame_f32().unwrap().unwrap();
+    ASSERT_EQ(frame.channels, 6_usize);
+    ASSERT_EQ(frame.samples.len(), 18_usize);
+    constexpr auto first = "\x0d\x2a\x47\x11\x42\x73"_bytes;
+    for (usize i {}; i < first.len(); ++i)
+        EXPECT_TRUE((frame.samples[i] - first[i].as_cast<f32>() / f32(255.f)).abs() < f32(1e-6f));
+}
+
 TEST(JxlChannels, KeepsSpotColorCfaAndOptionalPlanesSeparate) {
     auto image = lijxl::decode(special).unwrap();
     ASSERT_EQ(image.extra_channels.len(), 3_usize);
@@ -121,6 +136,12 @@ TEST(JxlChannels, ChargesEveryPixelPlaneToTheOutputAllocator) {
     auto frame = decoder.next_frame(rstd::alloc::SharedAllocator::make(budget.clone()));
     EXPECT_TRUE(frame.unwrap_err().is_Allocation());
     EXPECT_EQ(budget.statistics().live_bytes, 0_usize);
+
+    auto floats = lijxl::Decoder::open(alpha_second).unwrap();
+    auto tiny   = rstd::alloc::BudgetAllocator<>::try_make(71_usize).unwrap();
+    auto output = floats.next_frame_f32(rstd::alloc::SharedAllocator::make(tiny.clone()));
+    EXPECT_TRUE(output.unwrap_err().is_Allocation());
+    EXPECT_EQ(tiny.statistics().live_bytes, 0_usize);
 }
 
 TEST(JxlChannels, AppliesCustomUpsamplingWeights) {
