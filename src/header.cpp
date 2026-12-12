@@ -69,39 +69,51 @@ auto read_depth(Bits& bits) -> JxlResult<unsigned> {
     if (rstd_try(bits.read(1))) return Err(Error::Unsupported());
     const auto depth = rstd_try(bits.field({ 0, 8 }, { 0, 10 }, { 0, 12 }, { 6, 1 }));
     if (depth > 31) return Err(Error::InvalidData());
-    if (depth != 8 && depth != 16) return Err(Error::Unsupported());
+    if (depth > 16) return Err(Error::Unsupported());
     return Ok(depth);
 }
 
-auto read_alpha(Bits& bits, unsigned depth) -> JxlResult<empty> {
-    if (rstd_try(bits.read(1))) {
-        if (depth != 8) return Err(Error::Unsupported());
-        return Ok(empty {});
-    }
+auto read_alpha(Bits& bits) -> JxlResult<unsigned> {
+    if (rstd_try(bits.read(1))) return Ok(8u);
     if (rstd_try(read_enum(bits)) != 0) return Err(Error::Unsupported());
-    if (rstd_try(read_depth(bits)) != depth) return Err(Error::Unsupported());
+    const auto depth = rstd_try(read_depth(bits));
     if (rstd_try(bits.read(2)) != 0) return Err(Error::Unsupported());
     rstd_try(skip_name(bits));
     if (rstd_try(bits.read(1))) return Err(Error::Unsupported());
-    return Ok(empty {});
+    return Ok(depth);
 }
 
-auto read_grayscale(Bits& bits) -> JxlResult<bool> {
-    if (rstd_try(bits.read(1))) return Ok(false);
+auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty> {
+    if (rstd_try(bits.read(1))) return Ok(empty {});
     if (rstd_try(bits.read(1))) return Err(Error::Unsupported()); // Embedded ICC profile.
     const auto space = rstd_try(read_enum(bits));
     if (space > 1) return Err(Error::Unsupported());
+    header.grayscale = space == 1;
     if (rstd_try(read_enum(bits)) != 1) return Err(Error::Unsupported()); // D65.
     if (space == 0 && rstd_try(read_enum(bits)) != 1) return Err(Error::Unsupported());
-    if (rstd_try(bits.read(1)) || rstd_try(read_enum(bits)) != 13) return Err(Error::Unsupported());
+    if (rstd_try(bits.read(1))) {
+        const auto gamma = rstd_try(bits.read(24));
+        if (gamma < (10000000u + 8191) / 8192 || gamma > 10000000u)
+            return Err(Error::InvalidData());
+        header.transfer_function = TransferFunction::Gamma;
+        header.gamma             = u32(gamma);
+    } else {
+        const auto transfer = rstd_try(read_enum(bits));
+        if (transfer == 8)
+            header.transfer_function = TransferFunction::Linear;
+        else if (transfer != 13)
+            return Err(Error::Unsupported());
+    }
     if (rstd_try(read_enum(bits)) > 3) return Err(Error::InvalidData());
-    return Ok(space == 1);
+    return Ok(empty {});
 }
 
 auto read_image_fields(Bits& bits, Metadata& metadata) -> JxlResult<empty> {
     const bool more = rstd_try(bits.read(1)) != 0;
     if (more) {
-        if (rstd_try(bits.read(3))) return Err(Error::Unsupported()); // Orientation.
+        metadata.header.source_orientation = u8(1 + rstd_try(bits.read(3)));
+        if (metadata.header.source_orientation > u8(4))
+            rstd::mem::swap(metadata.header.width, metadata.header.height);
         if (rstd_try(bits.read(1))) rstd_try(read_size(bits));
         if (rstd_try(bits.read(1)) || rstd_try(bits.read(1))) return Err(Error::Unsupported());
     }
@@ -111,10 +123,10 @@ auto read_image_fields(Bits& bits, Metadata& metadata) -> JxlResult<empty> {
     rstd_try(bits.skip(usize(1))); // 16-bit working buffer hint.
     const auto extra = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 4, 2 }, { 12, 1 }));
     if (extra > 1) return Err(Error::Unsupported());
-    if (extra == 1) rstd_try(read_alpha(bits, depth));
-    metadata.header.alpha     = extra == 1;
-    metadata.xyb              = rstd_try(bits.read(1)) != 0;
-    metadata.header.grayscale = rstd_try(read_grayscale(bits));
+    if (extra == 1) metadata.header.alpha_bits_per_sample = u8(rstd_try(read_alpha(bits)));
+    metadata.header.alpha = extra == 1;
+    metadata.xyb          = rstd_try(bits.read(1)) != 0;
+    rstd_try(read_color_encoding(bits, metadata.header));
     if (more && ! rstd_try(bits.read(1))) return Err(Error::Unsupported()); // Tone mapping.
     return skip_extensions(bits);
 }
@@ -174,7 +186,68 @@ auto read_sections(Bits& bits, unsigned count, Workspace& work) -> JxlResult<Buf
     return Ok(rstd::move(sections));
 }
 
-auto read_group_dim(Bits& bits, bool alpha) -> JxlResult<unsigned> {
+auto read_passes(Bits& bits) -> JxlResult<Passes> {
+    Passes passes;
+    passes.count = rstd_try(bits.field({ 0, 1 }, { 0, 2 }, { 0, 3 }, { 3, 4 }));
+    if (passes.count == 1) return Ok(passes);
+
+    const auto levels = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 0, 2 }, { 1, 3 }));
+    if (levels > passes.count) return Err(Error::InvalidData());
+    rstd_try(bits.skip(usize(2 * (passes.count - 1)))); // VarDCT coefficient shifts.
+    array<unsigned, 4> shifts {};
+    for (unsigned i = 0; i < levels; ++i) {
+        const auto shift = rstd_try(bits.read(2));
+        if (i && shift >= shifts[usize(i - 1)]) return Err(Error::InvalidData());
+        shifts[usize(i)] = shift;
+    }
+    unsigned previous = 0;
+    auto     next     = 3u;
+    for (unsigned i = 0; i < levels; ++i) {
+        const auto pass = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 0, 2 }, { 3, 0 }));
+        if (pass >= passes.count || (i && pass <= previous)) return Err(Error::InvalidData());
+        previous = pass;
+        while (next > shifts[usize(i)]) passes.by_shift[usize(--next)] = pass;
+    }
+    while (next) passes.by_shift[usize(--next)] = passes.count - 1;
+    return Ok(passes);
+}
+
+auto read_filter(Bits& bits) -> JxlResult<LoopFilter> {
+    LoopFilter filter;
+    if (rstd_try(bits.read(1))) return Ok(filter);
+    filter.gab = rstd_try(bits.read(1)) != 0;
+    if (filter.gab && rstd_try(bits.read(1))) {
+        for (usize i {}; i < filter.gab_weights.len(); i += usize(2)) {
+            auto& adjacent = filter.gab_weights[i];
+            auto& diagonal = filter.gab_weights[i + usize(1)];
+            adjacent       = rstd_try(bits.read_f16());
+            diagonal       = rstd_try(bits.read_f16());
+            if (f32(1.0f + 4.0f * (adjacent + diagonal)).abs() < f32(1e-8f))
+                return Err(Error::InvalidData());
+        }
+    }
+    filter.epf_iters = rstd_try(bits.read(2));
+    if (filter.epf_iters) {
+        if (rstd_try(bits.read(1))) {
+            for (auto& scale : filter.channel_scale) scale = rstd_try(bits.read_f16());
+            // The two reserved weight thresholds must also be finite.
+            rstd_try(bits.read_f16());
+            rstd_try(bits.read_f16());
+        }
+        if (rstd_try(bits.read(1))) {
+            filter.pass0_scale = rstd_try(bits.read_f16());
+            filter.pass2_scale = rstd_try(bits.read_f16());
+            filter.border_mul  = rstd_try(bits.read_f16());
+        }
+        filter.sigma = rstd_try(bits.read_f16());
+        if (filter.sigma < 1e-8f) return Err(Error::InvalidData());
+    }
+    rstd_try(skip_extensions(bits));
+    return Ok(filter);
+}
+
+auto read_grid(Bits& bits, const Header& header) -> JxlResult<GroupGrid> {
+    const auto alpha = header.alpha;
     if (rstd_try(bits.read(1))) return Err(Error::Unsupported()); // Default frame uses VarDCT.
     if (rstd_try(bits.read(2)) != 0 || ! rstd_try(bits.read(1))) return Err(Error::Unsupported());
     const auto flags = rstd_try(read_varint(bits));
@@ -182,16 +255,12 @@ auto read_group_dim(Bits& bits, bool alpha) -> JxlResult<unsigned> {
     if (rstd_try(bits.read(1))) return Err(Error::Unsupported());             // YCbCr.
     if (rstd_try(bits.read(alpha ? 4 : 2))) return Err(Error::Unsupported()); // Upsampling.
     const auto group_dim = 128u << rstd_try(bits.read(2));
-    if (rstd_try(bits.read(2)) != 0) return Err(Error::Unsupported());        // Multiple passes.
+    const auto passes    = rstd_try(read_passes(bits));
     if (rstd_try(bits.read(1))) return Err(Error::Unsupported());             // Crop.
     if (rstd_try(bits.read(alpha ? 4 : 2))) return Err(Error::Unsupported()); // Blending.
     if (! rstd_try(bits.read(1))) return Err(Error::Unsupported());           // More frames.
     rstd_try(skip_name(bits));
-    if (rstd_try(bits.read(1)) || rstd_try(bits.read(1)) || rstd_try(bits.read(2)))
-        return Err(Error::Unsupported()); // Gaborish or edge-preserving filter.
-    rstd_try(skip_extensions(bits));
-    rstd_try(skip_extensions(bits));
-    return Ok(group_dim);
+    return GroupGrid::make(header, group_dim, passes);
 }
 } // namespace
 
@@ -216,9 +285,10 @@ auto read_metadata(Bits& bits) -> JxlResult<Metadata> {
 
 auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame> {
     if (metadata.xyb) return Err(Error::Unsupported());
-    const auto dim      = rstd_try(read_group_dim(bits, metadata.header.alpha));
-    const auto grid     = rstd_try(GroupGrid::make(metadata.header, dim));
-    auto       sections = rstd_try(read_sections(bits, grid.section_count(), work));
-    return Ok(Frame { grid, rstd::move(sections) });
+    const auto grid   = rstd_try(read_grid(bits, metadata.header));
+    const auto filter = rstd_try(read_filter(bits));
+    rstd_try(skip_extensions(bits));
+    auto sections = rstd_try(read_sections(bits, grid.section_count(), work));
+    return Ok(Frame { grid, filter, rstd::move(sections) });
 }
 } // namespace lijxl

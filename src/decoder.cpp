@@ -121,7 +121,7 @@ auto matches_signature(slice<u8> bytes) noexcept -> bool {
 
 auto Header::pixel_format() const noexcept -> licolor::PixelFormat {
     using Format = licolor::PixelFormat;
-    if (bits_per_sample == u8(16)) {
+    if (bits_per_sample > u8(8) || alpha_bits_per_sample > u8(8)) {
         if (grayscale) return alpha ? Format::GrayAlpha16 : Format::Gray16;
         return alpha ? Format::Rgba16 : Format::Rgb16;
     }

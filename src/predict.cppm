@@ -14,6 +14,12 @@ using Wide = rstd::int64_t;
 struct Plane {
     unsigned    width {}, height {};
     Buffer<int> samples;
+    int         hshift {}, vshift {};
+
+    auto same_layout(const Plane& other) const noexcept -> bool {
+        return width == other.width && height == other.height && hshift == other.hshift &&
+               vshift == other.vshift;
+    }
 };
 
 struct PredictorConfig {
@@ -292,7 +298,7 @@ struct SampleContext {
         auto skip = property / 4;
         for (auto i = previous.len(); i > usize();) {
             const auto& other = previous[--i];
-            if (other.width != plane.width || other.height != plane.height) continue;
+            if (! other.same_layout(plane)) continue;
             if (skip != 0) {
                 --skip;
                 continue;

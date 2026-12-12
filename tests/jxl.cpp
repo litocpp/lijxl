@@ -272,16 +272,17 @@ TEST(Jxl, EncodesAllIntegerFormatsWithPaddedRows) {
 
 TEST(Jxl, EncodesPartialGroupsAndTransparentPixels) {
     Vec<u8> pixels;
-    for (unsigned i = 0; i < 259 * 257; ++i) {
+    for (unsigned i = 0; i < 515 * 257; ++i) {
         pixels.push(u8(i & 255));
         pixels.push(u8((i >> 8) & 255));
         pixels.push(u8(255 - (i & 255)));
         pixels.push(u8());
     }
     auto encoded =
-        lijxl::encode({ u32(259), u32(257), Format::Rgba8, usize(259 * 4), pixels.as_slice() });
+        lijxl::encode({ u32(515), u32(257), Format::Rgba8, usize(515 * 4), pixels.as_slice() });
     ASSERT_TRUE(encoded.is_ok());
-    auto decoded = lijxl::decode(encoded->as_slice());
+    // Enough for a 256x256 group, but not four full-size integer planes.
+    auto decoded = lijxl::decode(encoded->as_slice(), { .max_working_bytes = usize(1536 * 1024) });
     ASSERT_TRUE(decoded.is_ok());
     EXPECT_EQ(decoded->pixels.bytes(), pixels.as_slice());
 }

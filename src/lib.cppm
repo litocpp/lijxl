@@ -28,16 +28,36 @@ class Error {
 template<typename T>
 using JxlResult = Result<T, Error>;
 
-struct Header {
-    u32  width {}, height {};
-    u8   bits_per_sample { 8 };
-    bool grayscale {}, alpha {};
+enum class TransferFunction
+{
+    Srgb,
+    Linear,
+    Gamma
+};
 
+struct Header {
+    // Dimensions match the displayed pixels after applying source_orientation.
+    u32              width {}, height {};
+    u8               bits_per_sample { 8 };
+    bool             grayscale {}, alpha {};
+    u8               alpha_bits_per_sample { alpha ? bits_per_sample : u8() };
+    u8               source_orientation { 1 };
+    TransferFunction transfer_function { TransferFunction::Srgb };
+    // For Gamma the encoding exponent is gamma / 10,000,000. Zero otherwise.
+    u32 gamma {};
+
+    auto coded_width() const noexcept -> u32 { return source_orientation > u8(4) ? height : width; }
+    auto coded_height() const noexcept -> u32 {
+        return source_orientation > u8(4) ? width : height;
+    }
+
+    // Decoded channels use the full range of the narrowest 8/16-bit layout fitting both source depths.
     auto pixel_format() const noexcept -> licolor::PixelFormat;
 };
 
 struct Image {
-    Header               header;
+    Header header;
+    // Color samples retain the source transfer function.
     licolor::PixelBuffer pixels;
 };
 
@@ -104,7 +124,7 @@ struct EncodeOptions {
 
 using EncodedImage = ::alloc::vec::Vec<u8, SharedAllocator>;
 
-// Encodes a single lossless Modular image. Samples follow the PixelView byte order.
+// Encodes one lossless Modular image from 8- or 16-bit samples with the sRGB transfer function.
 auto encode(licolor::PixelView input, EncodeOptions options = {}, SharedAllocator allocator = {})
     -> JxlResult<EncodedImage>;
 } // namespace lijxl

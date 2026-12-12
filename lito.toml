@@ -10,12 +10,17 @@ module = "lijxl"
 archive = "lijxl"
 sources = [
   "src/lib.cppm", "src/common.cppm", "src/entropy.cppm", "src/predict.cppm",
+  "src/planes.cppm", "src/squeeze.cppm", "src/palette.cppm", "src/transforms.cppm",
+  "src/filter.cppm", "src/output.cppm",
   "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
 ]
 
 [[test]]
 name = "lijxl-tests"
-sources = ["tests/main.cpp", "tests/jxl.cpp"]
+sources = [
+  "tests/main.cpp", "tests/jxl.cpp", "tests/format.cpp",
+  "tests/groups.cpp", "tests/squeeze.cpp", "tests/palette.cpp",
+]
 
 [profile.base]
 safety = true

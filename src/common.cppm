@@ -109,6 +109,18 @@ public:
         return Ok(value);
     }
 
+    auto read_f16() -> JxlResult<float> {
+        const auto bits     = rstd_try(read(16));
+        const auto exponent = bits >> 10 & 31;
+        const auto fraction = bits & 1023;
+        if (exponent == 31) return Err(Error::InvalidData());
+        const auto value =
+            exponent
+                ? f32::from_bits(u32(((exponent + 112) << 23) | (fraction << 13))).to_primitive()
+                : static_cast<float>(fraction) * 0x1p-24f;
+        return Ok(bits & 0x8000 ? -value : value);
+    }
+
     auto field(Field a, Field b, Field c, Field d) -> JxlResult<unsigned> {
         return field(Fields { a, b, c, d });
     }
@@ -141,31 +153,61 @@ public:
     }
 };
 
+auto read_channel_index(Bits& bits) -> JxlResult<unsigned> {
+    return bits.field({ 3, 0 }, { 6, 8 }, { 10, 72 }, { 13, 1096 });
+}
+
 struct Metadata {
     Header header;
     bool   xyb {};
 };
 
+struct Passes {
+    unsigned count { 1 };
+    // Channels at shifts 0, 1 and 2 each belong to one AC pass. Higher shifts use DC.
+    array<unsigned, 3> by_shift {};
+};
+
 struct GroupGrid {
     unsigned group_dim, groups_x, groups_y, dc_groups;
 
-    static auto make(const Header& header, unsigned dim) -> JxlResult<GroupGrid> {
-        const auto x  = (header.width.to_primitive() - 1) / dim + 1;
-        const auto y  = (header.height.to_primitive() - 1) / dim + 1;
+    Passes passes;
+
+    static auto make(const Header& header, unsigned dim, Passes passes = {})
+        -> JxlResult<GroupGrid> {
+        const auto x  = (header.coded_width().to_primitive() - 1) / dim + 1;
+        const auto y  = (header.coded_height().to_primitive() - 1) / dim + 1;
         const auto dc = rstd::uint64_t((x + 7) / 8) * ((y + 7) / 8);
-        if (2 + dc + rstd::uint64_t(x) * y > 65536) return Err(Error::LimitExceeded());
-        return Ok(GroupGrid { dim, x, y, static_cast<unsigned>(dc) });
+        if (2 + dc + rstd::uint64_t(x) * y * passes.count > 65536)
+            return Err(Error::LimitExceeded());
+        return Ok(GroupGrid { dim, x, y, static_cast<unsigned>(dc), passes });
     }
 
     auto first_group() const noexcept -> unsigned {
-        return groups_x * groups_y == 1 ? 0 : 2 + dc_groups;
+        return groups_x * groups_y == 1 && passes.count == 1 ? 0 : 2 + dc_groups;
     }
 
-    auto section_count() const noexcept -> unsigned { return first_group() + groups_x * groups_y; }
+    auto section_count() const noexcept -> unsigned {
+        return first_group() + groups_x * groups_y * passes.count;
+    }
+};
+
+struct LoopFilter {
+    static constexpr float adjacent = static_cast<float>(1.1 * 0.104699568f);
+    static constexpr float diagonal = static_cast<float>(1.1 * 0.055680538f);
+
+    bool            gab { true };
+    unsigned        epf_iters { 2 };
+    array<float, 6> gab_weights { adjacent, diagonal, adjacent, diagonal, adjacent, diagonal };
+    array<float, 3> channel_scale { 40.0f, 5.0f, 3.5f };
+    float pass0_scale { 0.9f }, pass2_scale { 6.5f }, border_mul { 2.0f / 3.0f }, sigma { 1.0f };
+
+    auto enabled() const noexcept -> bool { return gab || epf_iters; }
 };
 
 struct Frame {
     GroupGrid         grid;
+    LoopFilter        filter;
     Buffer<slice<u8>> sections;
 };
 
