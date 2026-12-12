@@ -313,14 +313,15 @@ struct EntropyHistogram {
     }
 };
 
+auto read_context_map(Bits& bits, mut_ref<unsigned[]> clusters, Workspace& work)
+    -> JxlResult<unsigned>;
+
 class EntropyCode {
     Buffer<unsigned>         clusters_;
     Buffer<EntropyHistogram> histograms_;
     unsigned                 min_symbol_ {}, min_length_ {};
     HybridUint               length_;
     friend class EntropyReader;
-
-    auto read_contexts(Bits& bits, Workspace& work) -> JxlResult<unsigned>;
 
 public:
     static auto read(Bits& bits, unsigned contexts, Workspace& work, bool allow_lz77 = true)
@@ -335,7 +336,7 @@ public:
             code.length_     = rstd_try(HybridUint::read(bits, 8));
         }
         code.clusters_    = rstd_try(work.make<unsigned>(usize(contexts)));
-        const auto count  = rstd_try(code.read_contexts(bits, work));
+        const auto count  = rstd_try(read_context_map(bits, code.clusters_.deref_mut(), work));
         const bool prefix = rstd_try(bits.read(1));
         const auto width  = prefix ? 15u : 5u + rstd_try(bits.read(2));
         code.histograms_  = rstd_try(work.make<EntropyHistogram>(usize(count)));
@@ -455,21 +456,29 @@ public:
     }
 };
 
-auto EntropyCode::read_contexts(Bits& bits, Workspace& work) -> JxlResult<unsigned> {
-    if (clusters_.len() == usize(1)) return Ok(1u);
+auto read_context_map(Bits& bits, mut_ref<unsigned[]> clusters, Workspace& work)
+    -> JxlResult<unsigned> {
+    if (clusters.is_empty()) return Err(Error::InvalidData());
+    if (clusters.len() == usize(1)) {
+        clusters[usize()] = 0;
+        return Ok(1u);
+    }
     if (rstd_try(bits.read(1))) {
         const auto width = rstd_try(bits.read(2));
-        if (! width) return Ok(1u);
-        for (auto& cluster : clusters_) cluster = rstd_try(bits.read(width));
+        if (! width) {
+            for (auto& cluster : clusters) cluster = 0;
+            return Ok(1u);
+        }
+        for (auto& cluster : clusters) cluster = rstd_try(bits.read(width));
     } else {
         const bool mtf = rstd_try(bits.read(1));
         // At two contexts a nested LZ77 distance map would recurse indefinitely.
-        auto model  = rstd_try(EntropyCode::read(bits, 1, work, clusters_.len() > usize(2)));
-        auto reader = rstd_try(EntropyReader::begin(bits, model, work, clusters_.len()));
+        auto model  = rstd_try(EntropyCode::read(bits, 1, work, clusters.len() > usize(2)));
+        auto reader = rstd_try(EntropyReader::begin(bits, model, work, clusters.len()));
         array<unsigned, 256> order {};
         if (mtf)
             for (unsigned i = 0; i < 256; ++i) order[usize(i)] = i;
-        for (auto& cluster : clusters_) {
+        for (auto& cluster : clusters) {
             const auto index = rstd_try(reader.read(bits, 0));
             if (index >= 256) return Err(Error::InvalidData());
             cluster = index;
@@ -483,7 +492,7 @@ auto EntropyCode::read_contexts(Bits& bits, Workspace& work) -> JxlResult<unsign
     }
     array<bool, 256> seen {};
     unsigned         count = 0;
-    for (auto index : clusters_) {
+    for (auto index : clusters) {
         seen[usize(index)] = true;
         count              = rstd::cmp::max(count, index + 1);
     }
@@ -491,5 +500,48 @@ auto EntropyCode::read_contexts(Bits& bits, Workspace& work) -> JxlResult<unsign
         if (! seen[usize(i)]) return Err(Error::InvalidData());
     }
     return Ok(count);
+}
+
+auto read_permutation(Bits&          bits,
+                      EntropyReader& reader,
+                      unsigned       skip,
+                      unsigned       count,
+                      Workspace&     work,
+                      auto&&         assign) -> JxlResult<empty> {
+    if (skip > count || count > 65536) return Err(Error::InvalidData());
+    const auto context = [](unsigned value) {
+        return rstd::min(7u, entropy_bit_width(value));
+    };
+    const auto length = rstd_try(reader.read(bits, context(count)));
+    const auto size   = count - skip;
+    if (length > size) return Err(Error::InvalidData());
+    for (unsigned i = 0; i < skip; ++i) assign(i, i);
+    if (! length) {
+        for (unsigned i = skip; i < count; ++i) assign(i, i);
+        return Ok(empty {});
+    }
+
+    // Fenwick counts select the nth unused position after the fixed prefix.
+    auto available = rstd_try(work.make<unsigned>(usize(size + 1)));
+    for (unsigned i = 1; i <= size; ++i) available[usize(i)] = i & -i;
+    const auto top_bit  = 1u << (entropy_bit_width(size) - 1);
+    unsigned   previous = 0;
+    for (unsigned id = 0; id < size; ++id) {
+        unsigned rank = 0;
+        if (id < length) rank = rstd_try(reader.read(bits, context(previous)));
+        if (rank >= size - id) return Err(Error::InvalidData());
+        previous          = rank;
+        unsigned position = 0;
+        for (unsigned step = top_bit; step != 0; step >>= 1) {
+            const auto next = position + step;
+            if (next <= size && available[usize(next)] <= rank) {
+                rank -= available[usize(next)];
+                position = next;
+            }
+        }
+        assign(skip + id, skip + position);
+        for (unsigned i = position + 1; i <= size; i += i & -i) --available[usize(i)];
+    }
+    return Ok(empty {});
 }
 } // namespace lijxl

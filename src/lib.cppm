@@ -32,7 +32,8 @@ enum class TransferFunction
 {
     Srgb,
     Linear,
-    Gamma
+    Gamma,
+    Bt709
 };
 
 struct Header {
@@ -53,6 +54,9 @@ struct Header {
 
     // Decoded channels use the full range of the narrowest 8/16-bit layout fitting both source depths.
     auto pixel_format() const noexcept -> licolor::PixelFormat;
+
+    // Empty for a manually constructed header with an invalid exponent.
+    auto transfer_curve() const -> Option<licolor::TransferCurve>;
 };
 
 struct Image {

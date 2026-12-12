@@ -3,17 +3,11 @@ module;
 module lijxl:filter;
 import lijxl;
 import :common;
-import :predict;
 
 using namespace rstd::prelude;
 
 namespace lijxl
 {
-using FilterPixel = array<float, 3>;
-
-auto filter_madd(float a, float b, float c) noexcept -> float {
-    return rstd::num::mul_add(f32(a), f32(b), f32(c)).to_primitive();
-}
 
 struct FilterWindow {
     array<slice<FilterPixel>, 7> rows {};
@@ -80,15 +74,15 @@ struct FilterImage {
                     (p.at(0, -1)[c] + p.at(0, 1)[c]) + (p.at(-1, 0)[c] + p.at(1, 0)[c]);
                 const auto corners =
                     (p.at(-1, -1)[c] + p.at(-1, 1)[c]) + (p.at(1, -1)[c] + p.at(1, 1)[c]);
-                const auto cross = filter_madd(sides, axial[c], p.at(0, 0)[c] * center[c]);
-                result[c]        = filter_madd(corners, diagonal[c], cross);
+                const auto cross = madd(sides, axial[c], p.at(0, 0)[c] * center[c]);
+                result[c]        = madd(corners, diagonal[c], cross);
             }
             return result;
         });
     }
 
     template<unsigned pass>
-    void edge_preserving(const LoopFilter& filter, float inverse_sigma, float multiplier) {
+    void edge_preserving(const LoopFilter& filter, slice<float> slopes, float multiplier) {
         struct Offset {
             int y, x;
         };
@@ -112,6 +106,11 @@ struct FilterImage {
                                                                            Offset { 1, 0 } };
         const float                border = multiplier * filter.border_mul;
         apply<3 - pass>([&](const FilterWindow& p, int x, int y) {
+            const auto  stride        = (width + 7) / 8;
+            const float inverse_sigma = slopes.is_empty()
+                                            ? -1.1715728752538099f / filter.sigma
+                                            : slopes[usize(y / 8) * usize(stride) + usize(x / 8)];
+            if (inverse_sigma < -3.9052429175126997f) return p.at(0, 0);
             const bool  boundary = (x & 7) == 0 || (x & 7) == 7 || (y & 7) == 0 || (y & 7) == 7;
             const auto  scale    = inverse_sigma * (boundary ? border : multiplier);
             const auto& center   = p.at(0, 0);
@@ -131,13 +130,12 @@ struct FilterImage {
                             sad += f32(a - b).abs().to_primitive();
                         }
                     }
-                    distance = filter_madd(sad, filter.channel_scale[c], distance);
+                    distance = madd(sad, filter.channel_scale[c], distance);
                 }
-                const float weight = filter_madd(distance, scale, 1.0f);
+                const float weight = madd(distance, scale, 1.0f);
                 if (weight <= 0) return;
                 total += weight;
-                for (usize c {}; c < usize(3); ++c)
-                    sum[c] = filter_madd(weight, neighbor[c], sum[c]);
+                for (usize c {}; c < usize(3); ++c) sum[c] = madd(weight, neighbor[c], sum[c]);
             };
             if constexpr (pass == 0) {
                 for (auto offset : diamond) add(offset);
@@ -151,46 +149,26 @@ struct FilterImage {
     }
 };
 
-auto filter_colors(slice<Plane>      planes,
-                   const Header&     header,
-                   const LoopFilter& filter,
-                   Workspace&        work) -> JxlResult<Buffer<FilterPixel>> {
-    const auto width  = header.coded_width().to_primitive();
-    const auto height = header.coded_height().to_primitive();
-    const auto count  = usize(width) * usize(height);
-    const auto colors = header.grayscale ? usize(1) : usize(3);
-    if (! width || ! height || planes.len() < colors) return Err(Error::InvalidData());
-    for (usize c {}; c < colors; ++c) {
-        if (planes[c].width != width || planes[c].height != height ||
-            planes[c].samples.len() != count)
-            return Err(Error::InvalidData());
-    }
+auto apply_filters(Buffer<FilterPixel> values,
+                   unsigned            width,
+                   unsigned            height,
+                   const LoopFilter&   filter,
+                   slice<float>        slopes,
+                   Workspace&          work) -> JxlResult<Buffer<FilterPixel>> {
+    if (! filter.enabled()) return Ok(rstd::move(values));
     const auto  radius = filter.epf_iters == 3 ? 3u : filter.epf_iters ? 2u : 1u;
     FilterImage image { static_cast<int>(width),
                         static_cast<int>(height),
-                        rstd_try(work.make<FilterPixel>(count)),
+                        rstd::move(values),
                         rstd_try(work.make<FilterPixel>(usize(width) *
                                                         usize(rstd::min(height, radius + 1)))) };
-    const float scale =
-        1.0f / static_cast<float>((1u << header.bits_per_sample.to_primitive()) - 1);
-    for (usize i {}; i < count; ++i) {
-        for (usize c {}; c < usize(3); ++c)
-            image.pixels[i][c] =
-                static_cast<float>(planes[header.grayscale ? usize() : c].samples[i]) * scale;
-    }
     if (filter.gab) image.gaborish(filter);
     if (filter.epf_iters) {
-        // The EPF slope is 4 * (sqrt(0.5) - 1) / sigma. Skip smoothing below sigma 0.3.
-        const float inverse_sigma = -1.1715728752538099f / filter.sigma;
-        if (inverse_sigma >= -3.9052429175126997f) {
-            if (filter.epf_iters == 3)
-                image.edge_preserving<0>(
-                    filter, inverse_sigma, static_cast<float>(filter.pass0_scale * 1.65));
-            image.edge_preserving<1>(filter, inverse_sigma, 1.65f);
-            if (filter.epf_iters >= 2)
-                image.edge_preserving<2>(
-                    filter, inverse_sigma, static_cast<float>(filter.pass2_scale * 1.65));
-        }
+        if (filter.epf_iters == 3)
+            image.edge_preserving<0>(filter, slopes, static_cast<float>(filter.pass0_scale * 1.65));
+        image.edge_preserving<1>(filter, slopes, 1.65f);
+        if (filter.epf_iters >= 2)
+            image.edge_preserving<2>(filter, slopes, static_cast<float>(filter.pass2_scale * 1.65));
     }
     return Ok(rstd::move(image.pixels));
 }

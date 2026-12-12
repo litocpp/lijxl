@@ -186,9 +186,22 @@ auto Decoder::info() const& noexcept -> const Header& {
 
 auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {
     if (state_.is_none()) return Err(Error::InvalidState());
-    auto       state  = state_.take().unwrap();
-    const auto header = state->metadata.header;
-    const auto frame  = rstd_try(read_frame(state->bits, state->metadata, state->work));
+    auto        state  = state_.take().unwrap();
+    const auto  header = state->metadata.header;
+    FrameTarget target;
+    auto        decode_frame = [&](const Frame& frame) -> JxlResult<empty> {
+        if (frame.use_dc && target.pyramid[usize(frame.dc_level)].is_empty())
+            return Err(Error::InvalidData());
+        if (frame.modular) return decode_modular(frame, target, state->work);
+        return decode_vardct(frame, target, state->work);
+    };
+    auto frame = rstd_try(read_frame(state->bits, state->metadata, state->work));
+    while (frame.dc_level) {
+        if (! target.pyramid[usize(frame.dc_level - 1)].is_empty())
+            return Err(Error::Unsupported());
+        rstd_try(decode_frame(frame));
+        frame = rstd_try(read_frame(state->bits, state->metadata, state->work));
+    }
     if (state->bits.remaining() != usize()) return Err(Error::InvalidData());
     auto storage = licolor::PixelBuffer::make(header.width,
                                               header.height,
@@ -202,8 +215,9 @@ auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {
         default: return Err(Error::InvalidData());
         }
     }
-    auto pixels = storage.unwrap();
-    rstd_try(decode_modular(frame, header, pixels.view_mut(), state->work));
+    auto pixels   = storage.unwrap();
+    target.output = pixels.view_mut();
+    rstd_try(decode_frame(frame));
     return Ok(Image { header, rstd::move(pixels) });
 }
 

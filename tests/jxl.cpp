@@ -176,13 +176,13 @@ TEST(Jxl, RejectsTruncationNonzeroPaddingAndTrailingData) {
     EXPECT_TRUE(lijxl::decode(bytes.as_slice()).unwrap_err().is_InvalidData());
 }
 
-TEST(Jxl, RecognizesXybHeaderWithoutDecodingIt) {
+TEST(Jxl, ReportsMissingFrameAfterXybHeader) {
     auto opened = lijxl::Decoder::open("\xff\x0a\x60\x00\x10\x0c"_bytes);
     ASSERT_TRUE(opened.is_ok());
     auto decoder = opened.unwrap();
     EXPECT_EQ(decoder.info().width, u32(9));
     EXPECT_EQ(decoder.info().height, u32(13));
-    EXPECT_TRUE(rstd::move(decoder).decode().unwrap_err().is_Unsupported());
+    EXPECT_TRUE(rstd::move(decoder).decode().unwrap_err().is_UnexpectedEof());
 }
 
 TEST(Jxl, EnforcesSeparateInputOutputAndWorkingLimits) {

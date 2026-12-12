@@ -13,24 +13,25 @@ auto write_planes(slice<Plane>           planes,
                   const Header&          header,
                   licolor::PixelViewMut  output,
                   slice<array<float, 3>> filtered = {}) -> JxlResult<empty> {
-    const auto layout = licolor::pixel_layout(output.format);
-    if (planes.is_empty() || planes.len() != layout.channels) return Err(Error::InvalidData());
-    const auto& first  = planes[usize()];
-    const auto  width  = header.coded_width().to_primitive();
-    const auto  height = header.coded_height().to_primitive();
-    if (left > width || first.width > width - left || top > height || first.height > height - top)
+    const auto layout        = licolor::pixel_layout(output.format);
+    const auto colors        = header.grayscale ? usize(1) : usize(3);
+    const auto integer_start = filtered.is_empty() ? usize() : colors;
+    if (planes.len() + integer_start != layout.channels) return Err(Error::InvalidData());
+    const auto width       = header.coded_width().to_primitive();
+    const auto height      = header.coded_height().to_primitive();
+    const auto tile_width  = filtered.is_empty() ? planes[usize()].width : width;
+    const auto tile_height = filtered.is_empty() ? planes[usize()].height : height;
+    if (left > width || tile_width > width - left || top > height || tile_height > height - top)
         return Err(Error::InvalidData());
-    const auto samples = usize(first.width) * usize(first.height);
+    const auto samples = usize(tile_width) * usize(tile_height);
     if (! filtered.is_empty() && filtered.len() != samples) return Err(Error::InvalidData());
-    const auto         colors = header.grayscale ? usize(1) : usize(3);
     array<unsigned, 4> source_max {};
-    for (usize c {}; c < planes.len(); ++c) {
-        const auto& plane = planes[c];
-        if (! plane.same_layout(first) || plane.samples.len() != samples)
+    for (usize c = integer_start; c < layout.channels; ++c) {
+        const auto& plane = planes[c - integer_start];
+        if (plane.width != tile_width || plane.height != tile_height ||
+            plane.samples.len() != samples || plane.hshift || plane.vshift)
             return Err(Error::InvalidData());
-        const auto depth = header.alpha && c + usize(1) == planes.len()
-                               ? header.alpha_bits_per_sample
-                               : header.bits_per_sample;
+        const auto depth = c == colors ? header.alpha_bits_per_sample : header.bits_per_sample;
         source_max[c]    = (1u << depth.to_primitive()) - 1;
     }
     const auto orientation = header.source_orientation.to_primitive();
@@ -44,13 +45,13 @@ auto write_planes(slice<Plane>           planes,
     const bool wide        = layout.bytes_per_sample == usize(2);
     const auto target      = wide ? 65535u : 255u;
     usize      index {};
-    for (unsigned y = 0; y < first.height; ++y) {
+    for (unsigned y = 0; y < tile_height; ++y) {
         const auto row = usize(flip_y ? height - 1 - (top + y) : top + y) * y_step;
-        for (unsigned x = 0; x < first.width; ++x, ++index) {
+        for (unsigned x = 0; x < tile_width; ++x, ++index) {
             auto dest = row + usize(flip_x ? width - 1 - (left + x) : left + x) * x_step;
-            for (usize c {}; c < planes.len(); ++c) {
+            for (usize c {}; c < layout.channels; ++c) {
                 unsigned value;
-                if (! filtered.is_empty() && c < colors) {
+                if (c < integer_start) {
                     const auto sample = f32(filtered[index][c]).max(f32(0)).min(f32(1));
                     value             = (sample * f32(static_cast<float>(target)))
                                             .round_ties_even()
@@ -58,7 +59,7 @@ auto write_planes(slice<Plane>           planes,
                                             .to_primitive();
                 } else {
                     const auto max    = source_max[c];
-                    const auto sample = planes[c].samples[index];
+                    const auto sample = planes[c - integer_start].samples[index];
                     value = rstd::cmp::min(static_cast<unsigned>(rstd::cmp::max(sample, 0)), max);
                     if (max != target) value = (value * target + max / 2) / max;
                 }

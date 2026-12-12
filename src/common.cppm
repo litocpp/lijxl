@@ -157,13 +157,27 @@ auto read_channel_index(Bits& bits) -> JxlResult<unsigned> {
     return bits.field({ 3, 0 }, { 6, 8 }, { 10, 72 }, { 13, 1096 });
 }
 
+struct Opsin {
+    array<float, 9> matrix { 11.031566901960783f,  -9.866943921568629f, -0.16462299647058826f,
+                             -3.254147380392157f,  4.418770392156863f,  -0.16462299647058826f,
+                             -3.6588512862745097f, 2.7129230470588235f, 1.9459282392156863f };
+    static constexpr float bias = -0.0037930732552754493f;
+    array<float, 3>        biases { bias, bias, bias };
+    array<float, 4>        quant_biases { 1.0f - 0.05465007330715401f,
+                                          1.0f - 0.07005449891748593f,
+                                          1.0f - 0.049935103337343655f,
+                                          0.145f };
+};
+
 struct Metadata {
     Header header;
     bool   xyb {};
+    Opsin  opsin;
 };
 
 struct Passes {
-    unsigned count { 1 };
+    unsigned            count { 1 };
+    array<unsigned, 11> shifts {};
     // Channels at shifts 0, 1 and 2 each belong to one AC pass. Higher shifts use DC.
     array<unsigned, 3> by_shift {};
 };
@@ -202,19 +216,37 @@ struct LoopFilter {
     array<float, 3> channel_scale { 40.0f, 5.0f, 3.5f };
     float pass0_scale { 0.9f }, pass2_scale { 6.5f }, border_mul { 2.0f / 3.0f }, sigma { 1.0f };
 
+    array<float, 8> sharpness { 0.0f,     1.0f / 7, 2.0f / 7, 3.0f / 7,
+                                4.0f / 7, 5.0f / 7, 6.0f / 7, 1.0f };
+    float           quant_multiplier { 0.46f };
+
     auto enabled() const noexcept -> bool { return gab || epf_iters; }
 };
 
+auto madd(float a, float b, float c) noexcept -> float {
+    return rstd::num::mul_add(f32(a), f32(b), f32(c)).to_primitive();
+}
+
+using FilterPixel = array<float, 3>;
+
+struct FrameTarget {
+    licolor::PixelViewMut         output {};
+    array<Buffer<FilterPixel>, 4> pyramid {};
+};
+
 struct Frame {
-    GroupGrid         grid;
+    Metadata          metadata;
+    unsigned          dc_level {};
+    bool              use_dc {};
+    GroupGrid         grid {};
+    bool              modular {}, skip_smoothing {};
+    float             x_multiplier { 1 }, b_multiplier { 1 };
     LoopFilter        filter;
     Buffer<slice<u8>> sections;
 };
 
 auto read_metadata(Bits& bits) -> JxlResult<Metadata>;
 auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame>;
-auto decode_modular(const Frame&          frame,
-                    const Header&         header,
-                    licolor::PixelViewMut output,
-                    Workspace&            work) -> JxlResult<empty>;
+auto decode_vardct(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
+auto decode_modular(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
 } // namespace lijxl
