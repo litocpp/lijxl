@@ -10,6 +10,7 @@ using namespace rstd::prelude;
 namespace lijxl
 {
 struct DecoderState;
+struct EncoderState;
 struct ContainerState;
 using rstd::alloc::SharedAllocator;
 } // namespace lijxl
@@ -539,10 +540,127 @@ public:
 auto decode(slice<u8> input, DecodeLimits limits = {}, SharedAllocator allocator = {})
     -> JxlResult<Image>;
 
+// Fast uses a shared gradient model. Balanced samples predictors and transforms.
+// Best also prices additional models and keeps the smallest measured bitstream.
+enum class LosslessEffort
+{
+    Fast,
+    Balanced,
+    Best
+};
+
 struct EncodeOptions {
-    // Force a container even for Level 5. Level 10 always includes a jxll box.
-    bool  container = false;
-    usize max_output_bytes { 256 * 1024 * 1024 };
+    // Level 10 and metadata boxes force a container.
+    bool           container = false;
+    usize          max_output_bytes { 256 * 1024 * 1024 };
+    LosslessEffort effort { LosslessEffort::Balanced };
+    // Encoder scratch and packet index. Compressed frames count toward max_output_bytes.
+    usize max_working_bytes { 256 * 1024 * 1024 };
+    usize max_frames { 65536 }; // Includes preview and reference-only frames.
+};
+
+enum class FloatFormat
+{
+    GrayF16,
+    RgbF16,
+    GrayF32,
+    RgbF32
+};
+
+class EncoderFormat {
+    Option<licolor::PixelFormat> integer_;
+    FloatFormat                  floating_ { FloatFormat::RgbF32 };
+
+public:
+    EncoderFormat(licolor::PixelFormat format): integer_(Some(format)) {}
+    EncoderFormat(FloatFormat format): floating_(format) {}
+    auto integer_format() const noexcept -> Option<licolor::PixelFormat> { return integer_; }
+    auto layout() const noexcept -> licolor::PixelLayout {
+        if (integer_.is_some()) return licolor::pixel_layout(*integer_);
+        if (static_cast<unsigned>(floating_) > static_cast<unsigned>(FloatFormat::RgbF32))
+            return {};
+        const bool gray = floating_ == FloatFormat::GrayF16 || floating_ == FloatFormat::GrayF32;
+        const bool half = floating_ == FloatFormat::GrayF16 || floating_ == FloatFormat::RgbF16;
+        return { usize(gray ? 1 : 3), usize(half ? 2 : 4) };
+    }
+};
+
+// Tightly interleaved in FloatingFrame order. Half samples contain IEEE binary16 bits.
+template<typename T>
+struct FloatingView {
+    u32      width, height;
+    slice<T> samples;
+};
+
+struct EncoderConfig {
+    // Canvas and frame coordinates are in coded orientation.
+    u32                 width {}, height {};
+    EncoderFormat       format { licolor::PixelFormat::Rgb8 };
+    u8                  orientation { 1 };
+    Option<Animation>   animation {};
+    Option<PreviewInfo> preview {};
+    ColorDescription    color {};
+    // Replaces the structured color description. CMYK requires a CMYK profile.
+    Option<licolor::icc::ProfileView> icc {};
+    // Integer formats implicitly declare interleaved Alpha or Black before these planes.
+    // Floating inputs declare every extra channel here, including Alpha.
+    slice<ExtraChannelInfo> extra_channels {};
+    bool                    alpha_premultiplied {};
+};
+
+// Copy all components from a reference saved before color conversion.
+struct Patch {
+    unsigned source {}, sx {}, sy {}, width {}, height {}, x {}, y {};
+};
+
+struct FrameOptions {
+    // Zero duration hides nonfinal layers. Timecodes require an animation timebase.
+    u32       duration {}, timecode {};
+    slice<u8> name {};
+    int       x {}, y {};
+    BlendInfo blend {};
+    // Empty selects replace for every extra channel, including interleaved Alpha.
+    slice<BlendInfo> extra_blend {};
+    // Nonzero slots and reference-only frames require a later regular frame.
+    unsigned     save_as {};
+    bool         save_before_color {};
+    bool         reference_only {};
+    slice<Patch> patches {};
+};
+
+class Encoder {
+    using Storage = Box<EncoderState, SharedAllocator>;
+    Option<Storage> state_;
+    explicit Encoder(Storage state) noexcept;
+
+public:
+    Encoder(const Encoder&)                    = delete;
+    auto operator=(const Encoder&) -> Encoder& = delete;
+    Encoder(Encoder&& other) noexcept;
+    auto operator=(Encoder&& other) noexcept -> Encoder&;
+    ~Encoder();
+
+    // Configuration, names, planes and metadata are consumed during the call.
+    static auto create(const EncoderConfig& config,
+                       EncodeOptions        options   = {},
+                       SharedAllocator      allocator = {}) -> JxlResult<Encoder>;
+    // Metadata is emitted in insertion order before the codestream.
+    auto add_box(slice<u8> type, slice<u8> payload) & -> JxlResult<empty>;
+    auto add_preview(licolor::PixelView        pixels,
+                     slice<licolor::PixelView> extra = {}) & -> JxlResult<empty>;
+    // Pass separate gray planes in declaration order, at their native resolution.
+    auto add_frame(licolor::PixelView        pixels,
+                   FrameOptions              frame = {},
+                   slice<licolor::PixelView> extra = {}) & -> JxlResult<empty>;
+    // Floating channels have the same precision and dimensions as the color samples.
+    auto add_frame_f32(FloatingView<f32> pixels, FrameOptions frame = {}) & -> JxlResult<empty>;
+    auto add_frame_f16(FloatingView<u16> pixels, FrameOptions frame = {}) & -> JxlResult<empty>;
+    auto add_preview_f32(FloatingView<f32> pixels) & -> JxlResult<empty>;
+    auto add_preview_f16(FloatingView<u16> pixels) & -> JxlResult<empty>;
+    // Counts all submitted frames except the preview.
+    auto frame_count() const noexcept -> usize;
+    // The last regular frame is marked final here. Successful completion closes the encoder.
+    auto finish() & -> JxlResult<EncodedImage>;
 };
 
 // Encodes one lossless Modular image from 8- or 16-bit samples with the sRGB transfer function.
@@ -576,7 +694,7 @@ struct Impl<fmt::Display, lijxl::Error> : ImplBase<lijxl::Error> {
                 return write("allocation failed"_str);
             }
             RSTD_CASE(InvalidState) {
-                return write("invalid decoder state"_str);
+                return write("invalid codec state"_str);
             }
             RSTD_CASE(Io, cause) {
                 return write("I/O failed"_str) && f.write_fmt(fmt::Arguments::make(": {}", cause));

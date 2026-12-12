@@ -29,7 +29,7 @@ auto skip_extensions(Bits& bits) -> JxlResult<empty> {
 }
 
 auto read_name(Bits& bits, Workspace& work) -> JxlResult<Buffer<u8>> {
-    const auto n = rstd_try(bits.field({ 0, 0 }, { 4, 0 }, { 5, 16 }, { 10, 48 }));
+    const auto n = rstd_try(bits.field(name_fields));
     if (! n) return Ok(Buffer<u8> {});
     auto bytes = rstd_try(work.make<u8>(usize(n)));
     for (auto byte : bytes) byte = u8(rstd_try(bits.read(8)));
@@ -38,12 +38,10 @@ auto read_name(Bits& bits, Workspace& work) -> JxlResult<Buffer<u8>> {
 
 auto read_animation(Bits& bits) -> JxlResult<Animation> {
     Animation a;
-    a.ticks_per_second_numerator =
-        u32(rstd_try(bits.field({ 0, 100 }, { 0, 1000 }, { 10, 1 }, { 30, 1 })));
-    a.ticks_per_second_denominator =
-        u32(rstd_try(bits.field({ 0, 1 }, { 0, 1001 }, { 8, 1 }, { 10, 1 })));
-    a.loops          = u32(rstd_try(bits.field({ 0, 0 }, { 3, 0 }, { 16, 0 }, { 32, 0 })));
-    a.have_timecodes = rstd_try(bits.read(1)) != 0;
+    a.ticks_per_second_numerator   = u32(rstd_try(bits.field(numerator_fields)));
+    a.ticks_per_second_denominator = u32(rstd_try(bits.field(denominator_fields)));
+    a.loops                        = u32(rstd_try(bits.field(loops_fields)));
+    a.have_timecodes               = rstd_try(bits.read(1)) != 0;
     return Ok(a);
 }
 
@@ -57,7 +55,7 @@ auto read_size(Bits& bits, bool preview = false) -> JxlResult<Size> {
         if (preview) {
             if (small)
                 return Ok(8u * rstd_try(bits.field({ 0, 16 }, { 0, 32 }, { 5, 1 }, { 9, 33 })));
-            return bits.field({ 6, 1 }, { 8, 65 }, { 10, 321 }, { 12, 1345 });
+            return bits.field(preview_fields);
         }
         if (small) return Ok((rstd_try(bits.read(5)) + 1) * 8);
         return bits.field(dimension_fields);
@@ -82,7 +80,7 @@ auto read_depth(Bits& bits, auto& channel) -> JxlResult<empty> {
         if (exponent < 2 || exponent > 8 || depth < exponent + 3 || depth > exponent + 24)
             return Err(Error::InvalidData());
     } else {
-        depth = rstd_try(bits.field({ 0, 8 }, { 0, 10 }, { 0, 12 }, { 6, 1 }));
+        depth = rstd_try(bits.field(depth_fields));
         if (depth > 31) return Err(Error::InvalidData());
     }
     channel.bits_per_sample          = u8(depth);
@@ -97,7 +95,7 @@ auto read_extra(Bits& bits, Workspace& work) -> JxlResult<ExtraChannelInfo> {
     if (type > 6 && type != 16) return Err(Error::InvalidData());
     channel.type = static_cast<ExtraChannelType>(type);
     rstd_try(read_depth(bits, channel));
-    const auto shift = rstd_try(bits.field({ 0, 0 }, { 0, 3 }, { 0, 4 }, { 3, 1 }));
+    const auto shift = rstd_try(bits.field(shift_fields));
     if (shift > 3) return Err(Error::InvalidData());
     channel.dim_shift = u8(shift);
     channel.name      = rstd_try(read_name(bits, work));
@@ -106,7 +104,7 @@ auto read_extra(Bits& bits, Workspace& work) -> JxlResult<ExtraChannelInfo> {
     if (channel.type == ExtraChannelType::SpotColor)
         for (auto& v : channel.spot_color) v = f32(rstd_try(bits.read_f16()));
     if (channel.type == ExtraChannelType::Cfa)
-        channel.cfa_channel = u32(rstd_try(bits.field({ 0, 1 }, { 2, 0 }, { 4, 3 }, { 8, 19 })));
+        channel.cfa_channel = u32(rstd_try(bits.field(cfa_fields)));
     return Ok(rstd::move(channel));
 }
 
@@ -205,7 +203,7 @@ auto read_image_fields(Bits& bits, ParsedMetadata& parsed, Workspace& work) -> J
 
     rstd_try(read_depth(bits, metadata.header));
     rstd_try(bits.skip(usize(1))); // 16-bit working buffer hint.
-    const auto extra = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 4, 2 }, { 12, 1 }));
+    const auto extra = rstd_try(bits.field(extra_count_fields));
     if (extra) {
         parsed.extra = rstd_try(work.reserve<ExtraChannelInfo>(usize(extra)));
         for (unsigned i = 0; i < extra; ++i) {
@@ -346,11 +344,11 @@ auto read_chroma(Bits& bits) -> JxlResult<Chroma> {
 
 auto read_blend(Bits& bits, usize channels, bool partial) -> JxlResult<Blend> {
     Blend blend;
-    blend.mode = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 0, 2 }, { 2, 3 }));
+    blend.mode = rstd_try(bits.field(blend_fields));
     if (blend.mode > 4) return Err(Error::InvalidData());
     const bool weighted = channels != usize() && (blend.mode == 2 || blend.mode == 3);
     if (weighted) {
-        blend.alpha = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 0, 2 }, { 3, 3 }));
+        blend.alpha = rstd_try(bits.field(blend_alpha_fields));
         if (usize(blend.alpha) >= channels) return Err(Error::InvalidData());
     }
     if (weighted || blend.mode == 4) blend.clamp = rstd_try(bits.read(1)) != 0;
@@ -363,20 +361,17 @@ auto read_layer(Bits& bits, Frame& frame, Workspace& work, bool preview) -> JxlR
     const auto  canvas_width = frame.output_width, canvas_height = frame.output_height;
     if (rstd_try(bits.read(1))) {
         if (preview) return Err(Error::InvalidData());
-        constexpr Fields dimensions {
-            Field { 8, 0 }, Field { 11, 256 }, Field { 14, 2304 }, Field { 30, 18688 }
-        };
         if (! frame.reference_only) {
             auto position = [&]() -> JxlResult<int> {
-                const auto v = rstd_try(bits.field(dimensions));
+                const auto v = rstd_try(bits.field(layer_size_fields));
                 const auto n = static_cast<int>(v >> 1);
                 return Ok(v & 1 ? -1 - n : n);
             };
             frame.x0 = rstd_try(position());
             frame.y0 = rstd_try(position());
         }
-        frame.output_width  = rstd_try(bits.field(dimensions));
-        frame.output_height = rstd_try(bits.field(dimensions));
+        frame.output_width  = rstd_try(bits.field(layer_size_fields));
+        frame.output_height = rstd_try(bits.field(layer_size_fields));
         if (! frame.output_width || ! frame.output_height) return Err(Error::InvalidData());
     }
     const bool partial = frame.x0 > 0 || frame.y0 > 0 ||
@@ -394,8 +389,7 @@ auto read_layer(Bits& bits, Frame& frame, Workspace& work, bool preview) -> JxlR
             }
         }
         if (header.animation.is_some()) {
-            frame.info.duration =
-                u32(rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 8, 0 }, { 32, 0 })));
+            frame.info.duration = u32(rstd_try(bits.field(duration_fields)));
             if (header.animation->have_timecodes)
                 frame.info.timecode = u32(rstd_try(bits.read(32)));
         }

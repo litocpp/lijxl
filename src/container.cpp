@@ -367,6 +367,12 @@ auto Container::gain_map(usize index) const& -> JxlResult<GainMap> {
     return GainMap::parse(rstd_try(contents(index)));
 }
 
+auto validate_metadata_box(slice<u8> type, slice<u8> payload) -> JxlResult<empty> {
+    if (type.len() != usize(4) || structural(type)) return Err(Error::InvalidData());
+    rstd_try(underlying_type(type, payload));
+    return Ok(empty {});
+}
+
 auto encode_exif(slice<u8>       tiff,
                  slice<u8>       prefix,
                  usize           max_output_bytes,
@@ -415,8 +421,7 @@ struct BoxWriter {
     }
 
     auto metadata(const BoxEdit& edit) -> JxlResult<empty> {
-        if (edit.type.len() != usize(4) || structural(edit.type)) return Err(Error::InvalidData());
-        rstd_try(underlying_type(edit.type, edit.payload));
+        rstd_try(validate_metadata_box(edit.type, edit.payload));
         return put(edit.type, edit.payload);
     }
 

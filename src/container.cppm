@@ -7,6 +7,8 @@ using namespace rstd::literals;
 
 namespace lijxl
 {
+auto validate_metadata_box(slice<u8> type, slice<u8> payload) -> JxlResult<empty>;
+
 struct ContainerState {
     Workspace                            work;
     SharedAllocator                      upstream;

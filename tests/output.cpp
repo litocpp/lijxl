@@ -192,3 +192,18 @@ TEST(JxlOutput, ChecksLimitsOnSelectedFormatAndLeavesFailedRequestsRetryable) {
     EXPECT_EQ(frame.channels, 4_usize);
     EXPECT_EQ(frame.samples.len(), 16_usize);
 }
+
+TEST(JxlOutput, WritesInkCoverageWithImplicitBlackAndCmykProfile) {
+    auto source  = lijxl::decode(cmyk).unwrap();
+    auto encoder = lijxl::Encoder::create({ .width  = source.header.width,
+                                            .height = source.header.height,
+                                            .format = Format::Cmyk8,
+                                            .icc    = source.original_icc() })
+                       .unwrap();
+    encoder.add_frame(source.pixels.view()).unwrap();
+    auto encoded   = encoder.finish().unwrap();
+    auto roundtrip = lijxl::decode(encoded.as_slice()).unwrap();
+    EXPECT_TRUE(roundtrip.header.is_cmyk());
+    EXPECT_EQ(roundtrip.original_icc()->bytes(), source.original_icc()->bytes());
+    EXPECT_EQ(roundtrip.pixels.bytes(), source.pixels.bytes());
+}

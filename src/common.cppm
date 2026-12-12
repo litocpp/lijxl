@@ -96,6 +96,40 @@ constexpr array<TransferCode, 6> transfer_codes {
     TransferCode { TransferFunction::Dci, 17 },  TransferCode { TransferFunction::Hlg, 18 }
 };
 
+constexpr Fields name_fields { Field { 0, 0 }, Field { 4, 0 }, Field { 5, 16 }, Field { 10, 48 } };
+constexpr Fields numerator_fields { Field { 0, 100 },
+                                    Field { 0, 1000 },
+                                    Field { 10, 1 },
+                                    Field { 30, 1 } };
+constexpr Fields denominator_fields { Field { 0, 1 },
+                                      Field { 0, 1001 },
+                                      Field { 8, 1 },
+                                      Field { 10, 1 } };
+constexpr Fields loops_fields { Field { 0, 0 }, Field { 3, 0 }, Field { 16, 0 }, Field { 32, 0 } };
+constexpr Fields preview_fields { Field { 6, 1 },
+                                  Field { 8, 65 },
+                                  Field { 10, 321 },
+                                  Field { 12, 1345 } };
+constexpr Fields depth_fields { Field { 0, 8 }, Field { 0, 10 }, Field { 0, 12 }, Field { 6, 1 } };
+constexpr Fields shift_fields { Field { 0, 0 }, Field { 0, 3 }, Field { 0, 4 }, Field { 3, 1 } };
+constexpr Fields cfa_fields { Field { 0, 1 }, Field { 2, 0 }, Field { 4, 3 }, Field { 8, 19 } };
+constexpr Fields extra_count_fields { Field { 0, 0 },
+                                      Field { 0, 1 },
+                                      Field { 4, 2 },
+                                      Field { 12, 1 } };
+constexpr Fields blend_fields { Field { 0, 0 }, Field { 0, 1 }, Field { 0, 2 }, Field { 2, 3 } };
+constexpr Fields blend_alpha_fields { Field { 0, 0 },
+                                      Field { 0, 1 },
+                                      Field { 0, 2 },
+                                      Field { 3, 3 } };
+constexpr Fields duration_fields { Field { 0, 0 },
+                                   Field { 0, 1 },
+                                   Field { 8, 0 },
+                                   Field { 32, 0 } };
+constexpr Fields layer_size_fields { Field { 8, 0 },
+                                     Field { 11, 256 },
+                                     Field { 14, 2304 },
+                                     Field { 30, 18688 } };
 constexpr Fields dimension_fields { Field { 9, 1 },
                                     Field { 13, 1 },
                                     Field { 18, 1 },
@@ -317,10 +351,6 @@ using Blend = BlendInfo;
 struct OutputWindow {
     unsigned x {}, y {}, step { 1 };
     bool     raw {};
-};
-
-struct Patch {
-    unsigned source {}, sx {}, sy {}, width {}, height {}, x {}, y {};
 };
 
 struct Surface {

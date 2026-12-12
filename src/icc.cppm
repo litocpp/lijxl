@@ -10,8 +10,6 @@ using namespace rstd::literals;
 
 namespace lijxl
 {
-namespace
-{
 auto byte_kind(unsigned byte, bool recent) noexcept -> unsigned {
     if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')) return 0;
     if ((byte >= '0' && byte <= '9') || byte == '.' || byte == ',') return 1;
@@ -97,15 +95,9 @@ auto predicted_tag_size(unsigned tag, rstd::uint64_t previous) -> rstd::uint64_t
     }
 }
 
-struct IccOutput {
-    IccSymbols&   data;
-    IccCommands   commands;
-    mut_ref<u8[]> bytes;
-    unsigned      size;
-    unsigned      pos {};
-
-    auto header() -> JxlResult<empty> {
-        array<unsigned, 32> words {};
+struct IccHeaderPrediction {
+    array<unsigned, 32> words {};
+    explicit IccHeaderPrediction(unsigned size) {
         words[usize(0)]  = size;
         words[usize(2)]  = 4u << 24;
         words[usize(3)]  = keyword("mntr"_bytes);
@@ -115,17 +107,31 @@ struct IccOutput {
         words[usize(17)] = 0xf6d6;
         words[usize(18)] = 0x10000;
         words[usize(19)] = 0xd32d;
+    }
+    auto predict(unsigned pos, const auto& bytes) -> unsigned {
+        if (pos == 41) {
+            if (bytes[usize(40)] == u8('A')) words[usize(10)] = keyword("APPL"_bytes);
+            if (bytes[usize(40)] == u8('M')) words[usize(10)] = keyword("MSFT"_bytes);
+        } else if (pos == 42 && bytes[usize(40)] == u8('S')) {
+            if (bytes[usize(41)] == u8('G')) words[usize(10)] = keyword("SGI "_bytes);
+            if (bytes[usize(41)] == u8('U')) words[usize(10)] = keyword("SUNW"_bytes);
+        }
+        return pos >= 80 && pos < 84 ? u8(bytes[usize(pos - 76)]).to_primitive()
+                                     : words[usize(pos / 4)] >> (24 - 8 * (pos % 4));
+    }
+};
+
+struct IccOutput {
+    IccSymbols&   data;
+    IccCommands   commands;
+    mut_ref<u8[]> bytes;
+    unsigned      size;
+    unsigned      pos {};
+
+    auto header() -> JxlResult<empty> {
+        IccHeaderPrediction header(size);
         for (; pos < rstd::min(size, 128u); ++pos) {
-            if (pos == 41) {
-                if (bytes[usize(40)] == u8('A')) words[usize(10)] = keyword("APPL"_bytes);
-                if (bytes[usize(40)] == u8('M')) words[usize(10)] = keyword("MSFT"_bytes);
-            } else if (pos == 42 && bytes[usize(40)] == u8('S')) {
-                if (bytes[usize(41)] == u8('G')) words[usize(10)] = keyword("SGI "_bytes);
-                if (bytes[usize(41)] == u8('U')) words[usize(10)] = keyword("SUNW"_bytes);
-            }
-            const auto prediction = pos >= 80 && pos < 84
-                                        ? u8(bytes[usize(pos - 76)]).to_primitive()
-                                        : words[usize(pos / 4)] >> (24 - 8 * (pos % 4));
+            const auto prediction = header.predict(pos, bytes);
             bytes[usize(pos)]     = u8((rstd_try(data.read()) + prediction) & 255);
         }
         return Ok(empty {});
@@ -264,7 +270,32 @@ struct IccOutput {
         return Ok(empty {});
     }
 };
-} // namespace
+
+auto icc_residuals(slice<u8> bytes, auto emit) -> unsigned {
+    const auto          size = static_cast<unsigned>(bytes.len().to_primitive());
+    IccHeaderPrediction header(size);
+    unsigned            count  = 0;
+    auto                varint = [&](unsigned n) {
+        do {
+            emit((n & 127) | (n >= 128 ? 128u : 0u));
+            ++count;
+            n >>= 7;
+        } while (n);
+    };
+    varint(size);
+    const auto tail     = size - 128;
+    unsigned   commands = 3;
+    for (auto n = tail; n >= 128; n >>= 7) ++commands;
+    varint(commands);
+    varint(0); // No predicted tag directory.
+    varint(1); // Literal profile data after the header.
+    varint(tail);
+    for (unsigned i = 0; i < size; ++i) {
+        const auto prediction = i < 128 ? header.predict(i, bytes) : 0u;
+        emit((bytes[usize(i)].to_primitive() - prediction) & 255);
+    }
+    return count + size;
+}
 
 auto read_icc(Bits& bits, Workspace& work, usize max_bytes) -> JxlResult<Buffer<u8>> {
     const auto start   = bits.position();

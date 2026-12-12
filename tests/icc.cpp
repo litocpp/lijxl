@@ -169,3 +169,21 @@ TEST(JxlIcc, LimitsAndTruncation) {
     for (usize i {}; i < gray.len(); ++i)
         EXPECT_TRUE(lijxl::decode(gray.subslice(0_usize, i)).is_err());
 }
+
+TEST(JxlIcc, EncodesGrayProfileWithoutChangingItsBytes) {
+    auto source  = lijxl::Decoder::open(gray).unwrap();
+    auto encoder = lijxl::Encoder::create({ .width  = 2_u32,
+                                            .height = 1_u32,
+                                            .format = licolor::PixelFormat::Gray8,
+                                            .icc    = source.original_icc() })
+                       .unwrap();
+    auto wrong =
+        lijxl::Encoder::create({ .width = 2_u32, .height = 1_u32, .icc = source.original_icc() });
+    EXPECT_TRUE(wrong.unwrap_err().is_InvalidData());
+    encoder.add_frame({ 2_u32, 1_u32, licolor::PixelFormat::Gray8, 2_usize, "az"_bytes }).unwrap();
+    auto bytes = encoder.finish().unwrap();
+    auto dec   = lijxl::Decoder::open(bytes.as_slice()).unwrap();
+    EXPECT_EQ(dec.original_icc()->bytes(), gray_icc);
+    auto frame = dec.next_frame().unwrap().unwrap();
+    EXPECT_EQ(frame.pixels.bytes(), "az"_bytes);
+}

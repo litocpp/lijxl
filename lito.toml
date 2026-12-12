@@ -14,13 +14,13 @@ sources = [
   "src/channels.cppm", "src/compose.cppm", "src/splines.cppm", "src/noise.cppm", "src/filter.cppm",
   "src/output.cppm", "src/render.cppm", "src/streams.cppm",
   "src/dct.cppm", "src/inverse.cppm", "src/quant.cppm", "src/hf.cppm", "src/lf.cppm", "src/progress.cppm", "src/vardct.cpp",
-  "src/container.cppm", "src/input.cppm", "src/container.cpp", "src/gain_map.cpp", "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
+  "src/container.cppm", "src/input.cppm", "src/container.cpp", "src/gain_map.cpp", "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encode_bits.cppm", "src/lossless.cpp", "src/encoder.cpp",
 ]
 
 [[test]]
 name = "lijxl-tests"
 sources = [
-  "tests/main.cpp", "tests/jxl.cpp", "tests/format.cpp", "tests/float.cpp", "tests/highdepth.cpp",
+  "tests/main.cpp", "tests/encoder.cpp", "tests/jxl.cpp", "tests/format.cpp", "tests/float.cpp", "tests/highdepth.cpp",
   "tests/container.cpp", "tests/gain_map.cpp", "tests/icc.cpp", "tests/hdr.cpp", "tests/output.cpp",
   "tests/animation.cpp", "tests/compose.cpp", "tests/chroma.cpp", "tests/channels.cpp",
   "tests/splines.cpp", "tests/noise.cpp", "tests/preview.cpp",
