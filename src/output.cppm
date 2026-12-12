@@ -9,8 +9,6 @@ using namespace rstd::prelude;
 
 namespace lijxl
 {
-namespace
-{
 auto quantize(float sample, unsigned target) -> unsigned {
     return (f32(sample).max(f32(0)).min(f32(1)) * f32(static_cast<float>(target)))
         .round_ties_even()
@@ -75,8 +73,6 @@ auto float_channels(const Metadata& metadata) -> usize {
     return (metadata.header.grayscale ? usize(1) : usize(3)) + metadata.extra.len();
 }
 
-} // namespace
-
 auto write_planes(slice<Plane>          planes,
                   unsigned              left,
                   unsigned              top,
@@ -95,14 +91,13 @@ auto write_planes(slice<Plane>          planes,
         return Err(Error::InvalidData());
     const auto samples = usize(tile_width) * usize(tile_height);
     if (! filtered.is_empty() && filtered.len() != samples) return Err(Error::InvalidData());
-    array<unsigned, 4> source_max {};
+    const SampleFormat color(header.bits_per_sample, header.exponent_bits_per_sample);
+    const SampleFormat alpha(header.alpha_bits_per_sample, header.alpha_exponent_bits_per_sample);
     for (usize c = integer_start; c < layout.channels; ++c) {
         const auto& plane = planes[c - integer_start];
         if (plane.width != tile_width || plane.height != tile_height ||
             plane.samples.len() != samples || plane.hshift || plane.vshift)
             return Err(Error::InvalidData());
-        const auto depth = c == colors ? header.alpha_bits_per_sample : header.bits_per_sample;
-        source_max[c]    = (1u << depth.to_primitive()) - 1;
     }
     write_region(left,
                  top,
@@ -112,11 +107,14 @@ auto write_planes(slice<Plane>          planes,
                  output,
                  [&](usize index, usize c, unsigned target) {
                      if (c < integer_start) return quantize(filtered[index][c], target);
-                     const auto max    = source_max[c];
-                     const auto sample = planes[c - integer_start].samples[index];
+                     const auto& format = c == colors ? alpha : color;
+                     const auto  sample = planes[c - integer_start].samples[index];
+                     if (format.exponent) return quantize(format.decode(sample), target);
+                     const auto max = format.maximum;
                      const auto value =
                          rstd::cmp::min(static_cast<unsigned>(rstd::cmp::max(sample, 0)), max);
-                     return max == target ? value : (value * target + max / 2) / max;
+                     if (max == target) return value;
+                     return static_cast<unsigned>((rstd::uint64_t(value) * target + max / 2) / max);
                  });
     return Ok(empty {});
 }
@@ -134,27 +132,36 @@ auto validate_canvas(const Surface& image, const Metadata& metadata) -> JxlResul
     return Ok(empty {});
 }
 
+template<typename T>
 auto fits_float_output(const Metadata& metadata, usize limit) -> bool {
     const auto& header = metadata.header;
-    return usize(header.width.to_primitive()) <= limit / usize(sizeof(f32)) /
+    return usize(header.width.to_primitive()) <= limit / usize(sizeof(typename T::Sample)) /
                                                      float_channels(metadata) /
                                                      usize(header.height.to_primitive());
 }
 
+template<typename T>
 auto write_float_canvas(const Surface&  image,
                         const Metadata& metadata,
                         FrameInfo       info,
-                        SharedAllocator output) -> JxlResult<FloatFrame> {
+                        SharedAllocator output) -> JxlResult<T> {
+    using Sample = typename T::Sample;
     rstd_try(validate_canvas(image, metadata));
-    const auto& header   = metadata.header;
-    const auto  channels = float_channels(metadata);
-    const auto  colors   = channels - image.extra.len();
-    const auto  size     = image.colors.len() * channels;
-    Buffer<f32> samples(rstd::move(output));
+    const auto&    header   = metadata.header;
+    const auto     channels = float_channels(metadata);
+    const auto     colors   = channels - image.extra.len();
+    const auto     size     = image.colors.len() * channels;
+    Buffer<Sample> samples(rstd::move(output));
     if (samples.try_reserve_exact(size).is_err()) return Err(Error::Allocation());
     samples.resize_with(size, [] {
-        return f32();
+        return Sample();
     });
+    const auto convert = [](float value) -> Sample {
+        if constexpr (rstd::mtp::same_as<Sample, u16>)
+            return licolor::encode_f16(f32(value));
+        else
+            return f32(value);
+    };
     visit_region(0,
                  0,
                  image.width,
@@ -163,11 +170,11 @@ auto write_float_canvas(const Surface&  image,
                  usize(header.width.to_primitive()) * channels,
                  channels,
                  [&](usize i, usize dest) {
-                     for (usize c {}; c < colors; ++c) samples[dest++] = f32(image.colors[i][c]);
-                     for (const auto& plane : image.extra) samples[dest++] = f32(plane[i]);
+                     for (usize c {}; c < colors; ++c)
+                         samples[dest++] = convert(image.colors[i][c]);
+                     for (const auto& plane : image.extra) samples[dest++] = convert(plane[i]);
                  });
-    return Ok(FloatFrame {
-        rstd::move(info), header.width, header.height, channels, rstd::move(samples) });
+    return Ok(T { rstd::move(info), header.width, header.height, channels, rstd::move(samples) });
 }
 
 auto write_canvas(const Surface& image, const Metadata& metadata, DecodedFrame& output)

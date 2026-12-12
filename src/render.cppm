@@ -22,6 +22,17 @@ auto undo_opsin(mut_ref<FilterPixel[]> pixels, const Metadata& metadata) -> JxlR
     for (usize c {}; c < usize(3); ++c) roots[c] = f32(opsin.biases[c]).cbrt().to_primitive();
     const auto curve = header.transfer_curve();
     if (curve.is_none()) return Err(Error::InvalidData());
+    Option<licolor::ColorTransform> hlg;
+    if (header.transfer_function == TransferFunction::Hlg) {
+        auto transform = licolor::ColorTransform::make(
+            rstd_try(structured_encoding(header, licolor::TransferCurve::linear())),
+            rstd_try(structured_encoding(header, *curve)));
+        if (transform.is_err()) return Err(color_error(transform.unwrap_err()));
+        hlg = Some(transform.unwrap());
+    }
+    const bool power    = header.transfer_function == TransferFunction::Gamma ||
+                          header.transfer_function == TransferFunction::Dci;
+    const auto channels = header.grayscale ? usize(1) : usize(3);
     for (auto& p : pixels) {
         FilterPixel mixed { p[usize(1)] + p[usize()], p[usize(1)] - p[usize()], p[usize(2)] };
         for (usize c {}; c < usize(3); ++c) {
@@ -41,10 +52,15 @@ auto undo_opsin(mut_ref<FilterPixel[]> pixels, const Metadata& metadata) -> JxlR
                                                f64(p[usize(2)]) };
             p[usize()] = licolor::relative_luminance(linear).as_cast<f32>().to_primitive();
         }
-        const auto channels = header.grayscale ? usize(1) : usize(3);
+        if (hlg.is_some()) {
+            const auto encoded =
+                hlg->apply({ f64(p[usize()]), f64(p[usize(1)]), f64(p[usize(2)]) });
+            for (usize c {}; c < channels; ++c) p[c] = encoded[c].as_cast<f32>().to_primitive();
+            continue;
+        }
         for (usize c {}; c < channels; ++c) {
             auto& v = p[c];
-            if (header.transfer_function == TransferFunction::Gamma && v <= 1e-5f)
+            if (power && v <= 1e-5f)
                 v = 0;
             else
                 v = curve->encode(f64(v)).as_cast<f32>().to_primitive();

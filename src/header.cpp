@@ -73,12 +73,21 @@ auto read_size(Bits& bits, bool preview = false) -> JxlResult<Size> {
     return Ok(Size { static_cast<unsigned>(width), height });
 }
 
-auto read_depth(Bits& bits) -> JxlResult<unsigned> {
-    if (rstd_try(bits.read(1))) return Err(Error::Unsupported());
-    const auto depth = rstd_try(bits.field({ 0, 8 }, { 0, 10 }, { 0, 12 }, { 6, 1 }));
-    if (depth > 31) return Err(Error::InvalidData());
-    if (depth > 16) return Err(Error::Unsupported());
-    return Ok(depth);
+auto read_depth(Bits& bits, auto& channel) -> JxlResult<empty> {
+    const bool floating = rstd_try(bits.read(1)) != 0;
+    unsigned   depth, exponent = 0;
+    if (floating) {
+        depth    = rstd_try(bits.field({ 0, 32 }, { 0, 16 }, { 0, 24 }, { 6, 1 }));
+        exponent = rstd_try(bits.read(4)) + 1;
+        if (exponent < 2 || exponent > 8 || depth < exponent + 3 || depth > exponent + 24)
+            return Err(Error::InvalidData());
+    } else {
+        depth = rstd_try(bits.field({ 0, 8 }, { 0, 10 }, { 0, 12 }, { 6, 1 }));
+        if (depth > 31) return Err(Error::InvalidData());
+    }
+    channel.bits_per_sample          = u8(depth);
+    channel.exponent_bits_per_sample = u8(exponent);
+    return Ok(empty {});
 }
 
 auto read_extra(Bits& bits, Workspace& work) -> JxlResult<ExtraChannelInfo> {
@@ -86,9 +95,9 @@ auto read_extra(Bits& bits, Workspace& work) -> JxlResult<ExtraChannelInfo> {
     if (rstd_try(bits.read(1))) return Ok(rstd::move(channel));
     const auto type = rstd_try(read_enum(bits));
     if (type > 6 && type != 16) return Err(Error::InvalidData());
-    channel.type            = static_cast<ExtraChannelType>(type);
-    channel.bits_per_sample = u8(rstd_try(read_depth(bits)));
-    const auto shift        = rstd_try(bits.field({ 0, 0 }, { 0, 3 }, { 0, 4 }, { 3, 1 }));
+    channel.type = static_cast<ExtraChannelType>(type);
+    rstd_try(read_depth(bits, channel));
+    const auto shift = rstd_try(bits.field({ 0, 0 }, { 0, 3 }, { 0, 4 }, { 3, 1 }));
     if (shift > 3) return Err(Error::InvalidData());
     channel.dim_shift = u8(shift);
     channel.name      = rstd_try(read_name(bits, work));
@@ -101,33 +110,78 @@ auto read_extra(Bits& bits, Workspace& work) -> JxlResult<ExtraChannelInfo> {
     return Ok(rstd::move(channel));
 }
 
+auto read_chromaticity(Bits& bits) -> JxlResult<licolor::Chromaticity> {
+    auto coordinate = [&]() -> JxlResult<f64> {
+        const auto v =
+            rstd_try(bits.field({ 19, 0 }, { 19, 524288 }, { 20, 1048576 }, { 21, 2097152 }));
+        return Ok(f64(unpack_residual(v)) / f64(1000000));
+    };
+    const auto x = rstd_try(coordinate());
+    return Ok(licolor::Chromaticity { x, rstd_try(coordinate()) });
+}
+
 auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty> {
     if (rstd_try(bits.read(1))) return Ok(empty {});
+    auto&      color    = header.original_color;
     const auto embedded = rstd_try(bits.read(1));
     const auto space    = rstd_try(read_enum(bits));
     if (space > 1) return Err(Error::Unsupported());
     header.grayscale = space == 1;
     if (embedded) {
-        header.transfer_function = TransferFunction::Icc;
+        color.transfer_function = TransferFunction::Icc;
         return Ok(empty {});
     }
-    if (rstd_try(read_enum(bits)) != 1) return Err(Error::Unsupported()); // D65.
-    if (space == 0 && rstd_try(read_enum(bits)) != 1) return Err(Error::Unsupported());
-    if (rstd_try(bits.read(1))) {
-        const auto gamma         = rstd_try(bits.read(24));
-        header.transfer_function = TransferFunction::Gamma;
-        header.gamma             = u32(gamma);
-        if (header.transfer_curve().is_none()) return Err(Error::InvalidData());
-    } else {
-        const auto transfer = rstd_try(read_enum(bits));
-        if (transfer == 1)
-            header.transfer_function = TransferFunction::Bt709;
-        else if (transfer == 8)
-            header.transfer_function = TransferFunction::Linear;
-        else if (transfer != 13)
-            return Err(Error::Unsupported());
+    switch (rstd_try(read_enum(bits))) {
+    case 1: break;
+    case 2: color.white_point = rstd_try(read_chromaticity(bits)); break;
+    case 10: color.white_point = licolor::Chromaticity::equal_energy(); break;
+    case 11: color.white_point = licolor::Chromaticity::dci(); break;
+    default: return Err(Error::InvalidData());
     }
-    if (rstd_try(read_enum(bits)) > 3) return Err(Error::InvalidData());
+    if (! header.grayscale) {
+        switch (rstd_try(read_enum(bits))) {
+        case 1: break;
+        case 2:
+            color.primaries.red   = rstd_try(read_chromaticity(bits));
+            color.primaries.green = rstd_try(read_chromaticity(bits));
+            color.primaries.blue  = rstd_try(read_chromaticity(bits));
+            break;
+        case 9: color.primaries = licolor::RgbPrimaries::rec2020(); break;
+        case 11: color.primaries = licolor::RgbPrimaries::p3(); break;
+        default: return Err(Error::InvalidData());
+        }
+    }
+    if (rstd_try(bits.read(1))) {
+        const auto gamma        = rstd_try(bits.read(24));
+        color.transfer_function = TransferFunction::Gamma;
+        color.gamma             = u32(gamma);
+    } else {
+        switch (rstd_try(read_enum(bits))) {
+        case 1: color.transfer_function = TransferFunction::Bt709; break;
+        case 8: color.transfer_function = TransferFunction::Linear; break;
+        case 13: break;
+        case 16: color.transfer_function = TransferFunction::Pq; break;
+        case 17: color.transfer_function = TransferFunction::Dci; break;
+        case 18: color.transfer_function = TransferFunction::Hlg; break;
+        default: return Err(Error::InvalidData());
+        }
+    }
+    const auto intent = rstd_try(read_enum(bits));
+    if (intent > 3) return Err(Error::InvalidData());
+    color.rendering_intent = static_cast<licolor::RenderingIntent>(intent);
+    return Ok(empty {});
+}
+
+auto read_tone_mapping(Bits& bits, ToneMapping& tone) -> JxlResult<empty> {
+    if (rstd_try(bits.read(1))) return Ok(empty {});
+    tone.intensity_target        = f32(rstd_try(bits.read_f16()));
+    tone.min_nits                = f32(rstd_try(bits.read_f16()));
+    tone.relative_to_max_display = rstd_try(bits.read(1)) != 0;
+    tone.linear_below            = f32(rstd_try(bits.read_f16()));
+    if (tone.intensity_target <= f32() || tone.min_nits < f32() ||
+        tone.min_nits > tone.intensity_target || tone.linear_below < f32() ||
+        (tone.relative_to_max_display && tone.linear_below > f32(1.f)))
+        return Err(Error::InvalidData());
     return Ok(empty {});
 }
 
@@ -149,8 +203,7 @@ auto read_image_fields(Bits& bits, ParsedMetadata& parsed, Workspace& work) -> J
             metadata.header.animation = Some(rstd_try(read_animation(bits)));
     }
 
-    const auto depth                = rstd_try(read_depth(bits));
-    metadata.header.bits_per_sample = u8(depth);
+    rstd_try(read_depth(bits, metadata.header));
     rstd_try(bits.skip(usize(1))); // 16-bit working buffer hint.
     const auto extra = rstd_try(bits.field({ 0, 0 }, { 0, 1 }, { 4, 2 }, { 12, 1 }));
     if (extra) {
@@ -158,9 +211,10 @@ auto read_image_fields(Bits& bits, ParsedMetadata& parsed, Workspace& work) -> J
         for (unsigned i = 0; i < extra; ++i) {
             auto channel = rstd_try(read_extra(bits, work));
             if (! metadata.header.alpha && channel.type == ExtraChannelType::Alpha) {
-                metadata.header.alpha                 = true;
-                metadata.header.alpha_bits_per_sample = channel.bits_per_sample;
-                metadata.header.alpha_channel         = Some(usize(i));
+                metadata.header.alpha                          = true;
+                metadata.header.alpha_bits_per_sample          = channel.bits_per_sample;
+                metadata.header.alpha_exponent_bits_per_sample = channel.exponent_bits_per_sample;
+                metadata.header.alpha_channel                  = Some(usize(i));
             }
             parsed.extra.push(rstd::move(channel));
         }
@@ -168,7 +222,7 @@ auto read_image_fields(Bits& bits, ParsedMetadata& parsed, Workspace& work) -> J
     }
     metadata.xyb = rstd_try(bits.read(1)) != 0;
     rstd_try(read_color_encoding(bits, metadata.header));
-    if (more && ! rstd_try(bits.read(1))) return Err(Error::Unsupported()); // Tone mapping.
+    if (more) rstd_try(read_tone_mapping(bits, metadata.header.tone_mapping));
     return skip_extensions(bits);
 }
 
@@ -430,11 +484,53 @@ auto Header::transfer_curve() const -> Option<licolor::TransferCurve> {
     case TransferFunction::Srgb: return Some(Curve::srgb());
     case TransferFunction::Linear: return Some(Curve::linear());
     case TransferFunction::Bt709: return Some(Curve::bt709_linear_extension());
+    case TransferFunction::Pq: return Curve::pq(tone_mapping.intensity_target.as_cast<f64>());
+    case TransferFunction::Hlg: return Curve::hlg(tone_mapping.intensity_target.as_cast<f64>());
+    case TransferFunction::Dci: return Some(Curve::dci());
     case TransferFunction::Gamma:
         if (gamma < u32((10000000u + 8191) / 8192) || gamma > u32(10000000u)) return {};
         return Curve::power(gamma.as_cast<f64>() / f64(10000000));
     }
     return {};
+}
+
+auto structured_encoding(const Header& header, licolor::TransferCurve curve)
+    -> JxlResult<licolor::ColorEncoding> {
+    using Encoding    = licolor::ColorEncoding;
+    const auto color  = header.pixel_color();
+    auto       result = header.grayscale ? Encoding::gray(curve, color.white_point)
+                                         : Encoding::rgb(curve, color.primaries, color.white_point);
+    if (result.is_err()) return Err(color_error(result.unwrap_err()));
+    return Ok(result.unwrap());
+}
+
+auto prepare_opsin(Metadata& metadata) -> JxlResult<empty> {
+    const auto& h      = metadata.header;
+    auto&       matrix = metadata.opsin.matrix;
+    const auto  color  = h.pixel_color();
+    if (color.primaries != ColorDescription::srgb_primaries ||
+        color.white_point != licolor::Chromaticity::d65()) {
+        auto linear = rstd_try(structured_encoding(h, licolor::TransferCurve::linear()));
+        if (metadata.xyb && ! h.grayscale) {
+            auto source = licolor::ColorEncoding::rgb(licolor::TransferCurve::linear(),
+                                                      ColorDescription::srgb_primaries);
+            if (source.is_err()) return Err(color_error(source.unwrap_err()));
+            auto conversion = licolor::ColorTransform::make(source.unwrap(), rstd::move(linear));
+            if (conversion.is_err()) return Err(color_error(conversion.unwrap_err()));
+            // Convert each inverse Opsin column once, while it is still in linear light.
+            for (usize c {}; c < usize(3); ++c) {
+                const auto converted = conversion->apply(
+                    { f64(matrix[c]), f64(matrix[c + usize(3)]), f64(matrix[c + usize(6)]) });
+                for (usize i {}; i < usize(3); ++i)
+                    matrix[i * usize(3) + c] = converted[i].as_cast<f32>().to_primitive();
+            }
+        }
+    }
+    if (metadata.xyb) {
+        const float scale = 255.0f / h.tone_mapping.intensity_target.to_primitive();
+        for (auto& v : matrix) v *= scale;
+    }
+    return Ok(empty {});
 }
 
 auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata> {
@@ -464,7 +560,9 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
         }
     }
 
-    if (metadata.header.transfer_function == TransferFunction::Icc) {
+    auto& header = metadata.header;
+    auto& color  = header.original_color;
+    if (color.transfer_function == TransferFunction::Icc) {
         auto bytes   = rstd_try(read_icc(bits, work, max_icc_bytes));
         auto profile = licolor::icc::Profile::from_bytes(rstd::move(bytes), work.available_bytes());
         if (profile.is_err()) return Err(color_error(profile.unwrap_err()));
@@ -474,10 +572,24 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
         if (space != licolor::icc::rgb_space && space != licolor::icc::gray_space)
             return Err(Error::Unsupported());
         if (space != expected) return Err(Error::InvalidData());
+        color.rendering_intent = static_cast<licolor::RenderingIntent>(
+            profile->view().header().rendering_intent.to_primitive());
         parsed.profile = Some(profile.unwrap());
-        if (metadata.xyb) metadata.header.transfer_function = TransferFunction::Linear;
+    }
+    header.transfer_function = color.transfer_function;
+    header.gamma             = color.gamma;
+    if (color.transfer_function != TransferFunction::Icc && header.transfer_curve().is_none())
+        return Err(Error::InvalidData());
+    if (metadata.xyb && (color.transfer_function == TransferFunction::Icc ||
+                         (header.grayscale && color.white_point != licolor::Chromaticity::d65()))) {
+        if (color.transfer_function != TransferFunction::Icc)
+            rstd_try(structured_encoding(header, licolor::TransferCurve::linear()));
+        header.uses_original_color = false;
+        header.transfer_function   = TransferFunction::Linear;
+        header.gamma               = u32();
     }
     rstd_try(bits.align());
+    rstd_try(prepare_opsin(metadata));
     return Ok(rstd::move(parsed));
 }
 

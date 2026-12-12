@@ -87,6 +87,9 @@ TEST(JxlIcc, PreservesOriginalSamplesAndTransfersProfileToImage) {
 TEST(JxlIcc, XybReturnsLinearSamplesWithSeparateOriginalProfile) {
     auto image = lijxl::decode(xyb).unwrap();
     EXPECT_TRUE(image.header.transfer_function == lijxl::TransferFunction::Linear);
+    EXPECT_FALSE(image.header.uses_original_color);
+    EXPECT_TRUE(image.header.original_color.transfer_function == lijxl::TransferFunction::Icc);
+    EXPECT_TRUE(image.header.pixel_color().transfer_function == lijxl::TransferFunction::Linear);
     EXPECT_EQ(image.pixels.bytes(), "\x9c\x2d\x10"_bytes);
     const auto profile = image.original_icc().unwrap();
     EXPECT_EQ(profile.bytes().len(), 328_usize);

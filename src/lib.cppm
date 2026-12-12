@@ -34,7 +34,17 @@ enum class TransferFunction
     Linear,
     Gamma,
     Bt709,
-    Icc
+    Icc,
+    Pq,
+    Hlg,
+    Dci
+};
+
+struct ToneMapping {
+    // Target and minimum luminance in cd/m². linear_below may be relative to display peak.
+    f32  intensity_target { 255.0f }, min_nits {};
+    bool relative_to_max_display {};
+    f32  linear_below {};
 };
 
 // A frame lasts duration * ticks_per_second_denominator / ticks_per_second_numerator seconds.
@@ -64,6 +74,9 @@ struct ExtraChannelInfo {
     array<f32, 4>                          spot_color {};
     u32                                    cfa_channel {};
     ::alloc::vec::Vec<u8, SharedAllocator> name;
+    u8                                     exponent_bits_per_sample {};
+
+    auto pixel_format() const noexcept -> licolor::PixelFormat;
 };
 
 struct FrameInfo {
@@ -86,15 +99,35 @@ struct DecodedFrame {
 
 // Oriented, interleaved color samples followed by all extra channels in codestream order.
 // Values are not clipped or unpremultiplied. Integer samples are scaled by their source maximum.
-struct FloatFrame {
-    FrameInfo                               info;
-    u32                                     width {}, height {};
-    usize                                   channels {};
-    ::alloc::vec::Vec<f32, SharedAllocator> samples;
+template<typename T>
+    requires(rstd::mtp::same_as<T, f32> || rstd::mtp::same_as<T, u16>)
+struct FloatingFrame {
+    using Sample = T;
+    FrameInfo                             info;
+    u32                                   width {}, height {};
+    usize                                 channels {};
+    ::alloc::vec::Vec<T, SharedAllocator> samples;
 };
+
+using FloatFrame = FloatingFrame<f32>;
+// Each u16 holds the IEEE 754 binary16 bit pattern of one sample.
+using HalfFrame = FloatingFrame<u16>;
 
 struct PreviewInfo {
     u32 width {}, height {};
+};
+
+struct ColorDescription {
+    // JPEG XL's sRGB primaries also define the linear RGB basis of the inverse Opsin matrix.
+    static constexpr licolor::RgbPrimaries srgb_primaries { { f64(.639998686), f64(.330010138) },
+                                                            { f64(.300003784), f64(.600003357) },
+                                                            { f64(.150002046), f64(.059997204) } };
+
+    TransferFunction         transfer_function { TransferFunction::Srgb };
+    u32                      gamma {};
+    licolor::Chromaticity    white_point { licolor::Chromaticity::d65() };
+    licolor::RgbPrimaries    primaries { srgb_primaries };
+    licolor::RenderingIntent rendering_intent { licolor::RenderingIntent::RelativeColorimetric };
 };
 
 struct Header {
@@ -110,16 +143,29 @@ struct Header {
     Option<Animation>   animation {};
     Option<usize>       alpha_channel {};
     Option<PreviewInfo> preview {};
+    // A zero exponent width denotes an integer sample.
+    u8 exponent_bits_per_sample {}, alpha_exponent_bits_per_sample {};
+    // For embedded profiles use original_icc() instead of the structured coordinates.
+    ColorDescription original_color {};
+    bool             uses_original_color { true };
+    ToneMapping      tone_mapping {};
+
+    auto pixel_color() const noexcept -> ColorDescription {
+        auto color              = uses_original_color ? original_color : ColorDescription {};
+        color.transfer_function = transfer_function;
+        color.gamma             = gamma;
+        return color;
+    }
 
     auto coded_width() const noexcept -> u32 { return source_orientation > u8(4) ? height : width; }
     auto coded_height() const noexcept -> u32 {
         return source_orientation > u8(4) ? width : height;
     }
 
-    // Decoded channels use the full range of the narrowest 8/16-bit layout fitting both source depths.
+    // Integer output uses 16 bits for floating point or wider than 8-bit color or alpha.
     auto pixel_format() const noexcept -> licolor::PixelFormat;
 
-    // ICC may specify distinct curves for each channel. Use color_encoding() in that case.
+    // Use color_encoding() for channel-dependent ICC curves or the HLG display transform.
     auto transfer_curve() const -> Option<licolor::TransferCurve>;
 };
 
@@ -206,6 +252,7 @@ public:
     auto next_frame(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
     // Advances the same timeline as next_frame and preserves the source alpha association.
     auto next_frame_f32(SharedAllocator output = {}) & -> JxlResult<Option<FloatFrame>>;
+    auto next_frame_f16(SharedAllocator output = {}) & -> JxlResult<Option<HalfFrame>>;
     // Consumes the decoder and returns the next displayed frame with the global metadata.
     auto decode(SharedAllocator output = {}) && -> JxlResult<Image>;
 };

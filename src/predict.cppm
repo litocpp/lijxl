@@ -38,10 +38,6 @@ struct PredictorConfig {
     }
 };
 
-auto unpack_residual(unsigned value) noexcept -> int {
-    return static_cast<int>((value >> 1) ^ (0u - (value & 1u)));
-}
-
 struct Decision {
     unsigned property {};
     int      value {};

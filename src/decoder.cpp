@@ -121,7 +121,7 @@ auto fits_output(const Metadata& metadata, usize limit) -> bool {
     auto        bytes  = licolor::pixel_bytes(header.pixel_format());
     for (usize i {}; i < metadata.extra.len(); ++i) {
         if (header.alpha && *header.alpha_channel == i) continue;
-        bytes += metadata.extra[i].bits_per_sample > u8(8) ? usize(2) : usize(1);
+        bytes += licolor::pixel_bytes(metadata.extra[i].pixel_format());
     }
     return usize(header.width.to_primitive()) <=
            limit / bytes / usize(header.height.to_primitive());
@@ -139,7 +139,7 @@ auto pixel_encoding(const Header&                        header,
     }
     auto curve = header.transfer_curve();
     if (curve.is_none()) return Err(Error::InvalidData());
-    return Ok(header.grayscale ? Encoding::gray(*curve) : Encoding::rgb(*curve));
+    return structured_encoding(header, *curve);
 }
 } // namespace
 
@@ -147,9 +147,16 @@ auto matches_signature(slice<u8> bytes) noexcept -> bool {
     return starts_with(bytes, codestream_signature) || starts_with(bytes, container_signature);
 }
 
+auto ExtraChannelInfo::pixel_format() const noexcept -> licolor::PixelFormat {
+    return bits_per_sample > u8(8) || exponent_bits_per_sample != u8()
+               ? licolor::PixelFormat::Gray16
+               : licolor::PixelFormat::Gray8;
+}
+
 auto Header::pixel_format() const noexcept -> licolor::PixelFormat {
     using Format = licolor::PixelFormat;
-    if (bits_per_sample > u8(8) || alpha_bits_per_sample > u8(8)) {
+    if (bits_per_sample > u8(8) || alpha_bits_per_sample > u8(8) ||
+        exponent_bits_per_sample != u8() || alpha_exponent_bits_per_sample != u8()) {
         if (grayscale) return alpha ? Format::GrayAlpha16 : Format::Gray16;
         return alpha ? Format::Rgba16 : Format::Rgb16;
     }
@@ -265,8 +272,7 @@ auto DecoderState::create_frame(const Header& header, FrameInfo info, SharedAllo
     if (planes.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
     for (usize i {}; i < metadata.extra.len(); ++i) {
         if (header.alpha && *header.alpha_channel == i) continue;
-        const auto format = metadata.extra[i].bits_per_sample > u8(8) ? licolor::PixelFormat::Gray16
-                                                                      : licolor::PixelFormat::Gray8;
+        const auto format = metadata.extra[i].pixel_format();
         planes.push(ExtraPlane { i, rstd_try(allocate(format)) });
     }
     return Ok(DecodedFrame { rstd::move(info), rstd::move(pixels), rstd::move(planes) });
@@ -339,7 +345,7 @@ auto DecoderState::advance(SharedAllocator output, bool want_preview) -> JxlResu
                 target.output = result->pixels.view_mut();
             }
         } else {
-            if (displayed && ! fits_float_output(image, max_output_bytes))
+            if (displayed && ! fits_float_output<T>(image, max_output_bytes))
                 return Err(Error::LimitExceeded());
             target.direct = false;
         }
@@ -365,7 +371,7 @@ auto DecoderState::advance(SharedAllocator output, bool want_preview) -> JxlResu
                     rstd_try(create_frame(canvas, rstd::move(frame.info), rstd::move(output))));
                 rstd_try(write_canvas(rendered, image, *result));
             } else {
-                result = Some(rstd_try(write_float_canvas(
+                result = Some(rstd_try(write_float_canvas<T>(
                     rendered, image, rstd::move(frame.info), rstd::move(output))));
             }
         }
@@ -400,6 +406,11 @@ auto Decoder::next_frame(SharedAllocator output) & -> JxlResult<Option<DecodedFr
 auto Decoder::next_frame_f32(SharedAllocator output) & -> JxlResult<Option<FloatFrame>> {
     if (state_.is_none()) return Err(Error::InvalidState());
     return (*state_)->next<FloatFrame>(rstd::move(output));
+}
+
+auto Decoder::next_frame_f16(SharedAllocator output) & -> JxlResult<Option<HalfFrame>> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    return (*state_)->next<HalfFrame>(rstd::move(output));
 }
 
 auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {

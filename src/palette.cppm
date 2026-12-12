@@ -114,6 +114,8 @@ private:
         if (index >= 0 && static_cast<unsigned>(index) < table.width)
             return table.samples[usize(component) * usize(table.width) + usize(index)];
         if (component >= 3) return 0;
+        // Only implicit entries use a precision capped at 24 bits.
+        depth = rstd::cmp::min(depth, 24u);
         if (index < 0) return implicit_delta(index, component, depth);
 
         const auto position = static_cast<unsigned>(index) - table.width;

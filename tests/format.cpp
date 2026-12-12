@@ -100,9 +100,12 @@ TEST(JxlFormat, AppliesSourceOrientationAndReportsDisplayedDimensions) {
     }
 }
 
-TEST(JxlFormat, RejectsPrecisionWiderThanOutput) {
-    constexpr auto gray17 = "\xff\x0a\x08\x40\x0c\x01\xc5\x8d"_bytes;
-    EXPECT_TRUE(lijxl::Decoder::open(gray17).unwrap_err().is_Unsupported());
+TEST(JxlFormat, RetainsPrecisionWiderThanIntegerOutput) {
+    constexpr auto gray17  = "\xff\x0a\x08\x40\x0c\x01\xc5\x8d"_bytes;
+    auto           decoder = lijxl::Decoder::open(gray17).unwrap();
+    EXPECT_EQ(decoder.info().bits_per_sample, 17_u8);
+    EXPECT_TRUE(decoder.info().pixel_format() == licolor::PixelFormat::Gray16);
+    EXPECT_TRUE(decoder.next_frame().unwrap_err().is_UnexpectedEof());
 }
 
 TEST(JxlFormat, RetainsSourceTransferFunctionAndSamples) {

@@ -88,6 +88,50 @@ constexpr Fields section_fields { Field { 10, 0 },
                                   Field { 22, 17408 },
                                   Field { 30, 4211712 } };
 
+auto unpack_residual(unsigned value) noexcept -> int {
+    return static_cast<int>((value >> 1) ^ (0u - (value & 1u)));
+}
+
+auto unpack_float(unsigned bits, unsigned width, unsigned exponent_bits) -> float {
+    if (width == 32) return f32::from_bits(u32(bits)).to_primitive();
+    const unsigned sign          = (bits >> (width - 1)) << 31;
+    const unsigned fraction_bits = width - exponent_bits - 1;
+    const unsigned mask          = (1u << exponent_bits) - 1;
+    unsigned       exponent      = (bits >> fraction_bits) & mask;
+    unsigned       fraction      = (bits & ((1u << fraction_bits) - 1)) << (23 - fraction_bits);
+    if (exponent == mask) {
+        exponent = 255;
+    } else if (exponent || (fraction && exponent_bits < 8)) {
+        const unsigned bias = mask >> 1;
+        if (exponent) {
+            exponent += 127 - bias;
+        } else {
+            // A subnormal with a narrower exponent fits in the normal binary32 range.
+            const auto shift = u32(fraction).leading_zeros().to_primitive() - 8;
+            fraction         = (fraction << shift) & 0x7fffffu;
+            exponent         = 128 - bias - shift;
+        }
+    }
+    return f32::from_bits(u32(sign | (exponent << 23) | fraction)).to_primitive();
+}
+
+struct SampleFormat {
+    unsigned width, exponent, maximum;
+    double   scale;
+
+    SampleFormat(u8 bits, u8 exponent_bits)
+        : width(bits.to_primitive()),
+          exponent(exponent_bits.to_primitive()),
+          maximum(exponent ? 0 : (1u << width) - 1),
+          scale(maximum ? 1.0 / maximum : 0.0) {}
+
+    auto decode(int sample) const -> float {
+        if (exponent) return unpack_float(static_cast<unsigned>(sample), width, exponent);
+        if (width >= 23) return static_cast<float>(sample * scale);
+        return static_cast<float>(sample) * static_cast<float>(scale);
+    }
+};
+
 class Bits {
     slice<u8> bytes_;
     usize     bit_ {};
@@ -114,15 +158,9 @@ public:
     }
 
     auto read_f16() -> JxlResult<float> {
-        const auto bits     = rstd_try(read(16));
-        const auto exponent = bits >> 10 & 31;
-        const auto fraction = bits & 1023;
-        if (exponent == 31) return Err(Error::InvalidData());
-        const auto value =
-            exponent
-                ? f32::from_bits(u32(((exponent + 112) << 23) | (fraction << 13))).to_primitive()
-                : static_cast<float>(fraction) * 0x1p-24f;
-        return Ok(bits & 0x8000 ? -value : value);
+        const auto bits = rstd_try(read(16));
+        if ((bits & 0x7c00u) == 0x7c00u) return Err(Error::InvalidData());
+        return Ok(unpack_float(bits, 16, 5));
     }
 
     auto field(Field a, Field b, Field c, Field d) -> JxlResult<unsigned> {
@@ -346,6 +384,8 @@ auto color_error(licolor::icc::Error error) -> Error {
     }
 }
 
+auto structured_encoding(const Header& header, licolor::TransferCurve curve)
+    -> JxlResult<licolor::ColorEncoding>;
 auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata>;
 auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
     -> JxlResult<Frame>;

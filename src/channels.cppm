@@ -234,12 +234,11 @@ auto collect_extra(slice<Plane> planes, const Frame& frame, Workspace& work)
         if (shift > 3 || ((width - 1) >> shift) + 1 != source.width ||
             ((height - 1) >> shift) + 1 != source.height)
             return Err(Error::InvalidData());
-        const auto depth = frame.metadata.extra[c].bits_per_sample.to_primitive();
-        if (! depth || depth > 16) return Err(Error::Unsupported());
-        const auto scale  = 1.0f / static_cast<float>((1u << depth) - 1);
-        auto       values = rstd_try(work.make<float>(usize(width) * usize(height)));
-        const auto read   = [&](usize i) {
-            return static_cast<float>(source.samples[i]) * scale;
+        const auto&        channel = frame.metadata.extra[c];
+        const SampleFormat format(channel.bits_per_sample, channel.exponent_bits_per_sample);
+        auto               values = rstd_try(work.make<float>(usize(width) * usize(height)));
+        const auto         read   = [&](usize i) {
+            return format.decode(source.samples[i]);
         };
         if (shift) {
             rstd_try(upsample(frame, shift, width, height, read, [&](usize i, float value) {

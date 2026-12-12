@@ -32,9 +32,8 @@ auto collect_colors(slice<Plane>    planes,
             planes[c].samples.len() != usize(layout.width) * usize(layout.height))
             return Err(Error::InvalidData());
     }
-    auto        values = rstd_try(work.make<FilterPixel>(count));
-    const float scale =
-        1.0f / static_cast<float>((1u << header.bits_per_sample.to_primitive()) - 1);
+    auto               values = rstd_try(work.make<FilterPixel>(count));
+    const SampleFormat format(header.bits_per_sample, header.exponent_bits_per_sample);
     if (frame.chroma.subsampled()) {
         for (usize c {}; c < usize(3); ++c) {
             const auto& plane = planes[c];
@@ -42,7 +41,7 @@ auto collect_colors(slice<Plane>    planes,
             for (unsigned y = 0; y < plane.height; ++y) {
                 auto dest = usize(y) * usize(width);
                 for (unsigned x = 0; x < plane.width; ++x)
-                    values[dest++][c] = static_cast<float>(plane.samples[i++]) * scale;
+                    values[dest++][c] = format.decode(plane.samples[i++]);
             }
         }
         return Ok(rstd::move(values));
@@ -50,15 +49,14 @@ auto collect_colors(slice<Plane>    planes,
     for (usize i {}; i < count; ++i) {
         if (metadata.xyb) {
             const auto y = planes[usize()].samples[i];
-            const auto b = Wide(planes[usize(2)].samples[i]) + y;
+            const auto b = static_cast<int>(Wide(planes[usize(2)].samples[i]) + y);
             values[i] =
                 FilterPixel { static_cast<float>(planes[usize(1)].samples[i]) * weights[usize()],
                               static_cast<float>(y) * weights[usize(1)],
                               static_cast<float>(b) * weights[usize(2)] };
         } else {
             for (usize c {}; c < usize(3); ++c)
-                values[i][c] =
-                    static_cast<float>(planes[colors == usize(1) ? usize() : c].samples[i]) * scale;
+                values[i][c] = format.decode(planes[colors == usize(1) ? usize() : c].samples[i]);
         }
     }
     return Ok(rstd::move(values));
