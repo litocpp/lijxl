@@ -169,6 +169,43 @@ TEST(JxlContainer, AddsMetadataToNakedCodestreamAndBoundsAnOpenEndedBox) {
     EXPECT_EQ(finite.codestream(), rgb);
 }
 
+TEST(JxlContainer, CollectsMetadataAcrossBoxesAndReusesBrotliContents) {
+    using limediameta::PacketKind;
+    auto metadata = limediameta::Metadata::collect().unwrap();
+    {
+        auto file = with_metadata("brob"_bytes, xmp_brob);
+        auto exif = lijxl::encode_exif(tiff, "Exif\0\0"_bytes).unwrap();
+        append(file, "Exif"_bytes, exif.as_slice());
+        lijxl::GainMap map;
+        auto           params = limediameta::GainMapMetadata {}.serialize().unwrap();
+        map.metadata          = params.as_slice();
+        map.codestream        = rgb;
+        auto gain             = map.serialize().unwrap();
+        append(file, "jhgm"_bytes, gain.as_slice());
+        append(file, "brob"_bytes, compressed);
+        auto decoder = lijxl::Decoder::stream({ .max_total_decompressed_bytes = xmp.len() + 5_usize,
+                                                .metadata                     = metadata })
+                           .unwrap();
+        for (usize i {}; i < file.len(); ++i) {
+            decoder.feed(file.as_slice().subslice(i, 1_usize)).unwrap();
+            for (;;) {
+                auto kind = decoder.process().unwrap().kind;
+                if (kind == lijxl::EventKind::NeedInput) break;
+                ASSERT_FALSE(kind == lijxl::EventKind::Done);
+            }
+        }
+        decoder.close_input().unwrap();
+        EXPECT_TRUE(decoder.process().unwrap().kind == lijxl::EventKind::Done);
+        EXPECT_EQ(decoder.container().contents(2_usize).unwrap(), xmp);
+        EXPECT_EQ(decoder.container().contents(6_usize).unwrap(), "hello"_bytes);
+        EXPECT_EQ(metadata.bytes(PacketKind::GainMap).unwrap(), params.as_slice());
+    }
+    EXPECT_EQ(metadata.bytes(PacketKind::Xmp).unwrap(), xmp);
+    auto decoded_exif = metadata.exif().unwrap().unwrap();
+    EXPECT_EQ(decoded_exif.bytes(), tiff);
+    EXPECT_EQ(metadata.gain_map().unwrap().unwrap().channel_count(), 1_usize);
+}
+
 TEST(JxlContainer, CachesBrotliContentsWithinSingleAndCumulativeLimits) {
     auto file = with_metadata("brob"_bytes, xmp_brob);
     append(file, "brob"_bytes, compressed);

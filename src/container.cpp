@@ -75,6 +75,19 @@ auto file_version(const BoxInfo& box) -> JxlResult<u32> {
     return Err(Error::InvalidData());
 }
 
+struct ExifPayload {
+    slice<u8> prefix, tiff;
+};
+
+auto split_exif(slice<u8> payload) -> JxlResult<ExifPayload> {
+    if (payload.len() < usize(4)) return Err(Error::InvalidData());
+    const auto offset = be32(payload).as_cast<usize>();
+    if (offset > payload.len() - usize(4)) return Err(Error::InvalidData());
+    return Ok(
+        ExifPayload { payload.subslice(usize(4), offset),
+                      payload.subslice(usize(4) + offset, payload.len() - usize(4) - offset) });
+}
+
 auto meta_error(limediameta::Error error) -> Error {
     switch (error) {
     case limediameta::Error::InvalidData: return Error::InvalidData();
@@ -214,6 +227,7 @@ auto ContainerState::scan(bool closed) -> JxlResult<empty> {
             rstd_try(work.grow(boxes, growth));
         }
         boxes.push(rstd::move(box));
+        rstd_try(collect_metadata(index));
         if (streaming && parts != usize() && expected_parts == parts && ! assembled) {
             if (unordered) {
                 joined = EncodedImage {};
@@ -317,22 +331,31 @@ auto Container::level() const noexcept -> u8 {
 
 auto Container::contents(usize index) const& -> JxlResult<slice<u8>> {
     if (state_.is_none()) return Err(Error::InvalidState());
-    if (index >= boxes().len()) return Err(Error::InvalidData());
-    const auto& box = boxes()[index];
+    return (*state_)->contents(index);
+}
+
+auto ContainerState::contents(usize index) const -> JxlResult<slice<u8>> {
+    if (index >= boxes.len()) return Err(Error::InvalidData());
+    const auto& box = boxes[index];
     if (! box.compressed()) return Ok(box.payload);
-    const auto& state = *state_;
-    if (state->expanded.is_empty())
-        state->expanded = rstd_try(state->work.make<Option<EncodedImage>>(boxes().len()));
-    auto& entry = state->expanded[index];
+    if (expanded.is_empty()) {
+        expanded = rstd_try(work.make<Option<EncodedImage>>(boxes.len()));
+    } else if (index >= expanded.len()) {
+        // A streaming reader may have cached an earlier box before the index was complete.
+        rstd_try(work.grow(expanded, boxes.len() - expanded.len()));
+        expanded.resize_with(boxes.len(), [] {
+            return Option<EncodedImage> {};
+        });
+    }
+    auto& entry = expanded[index];
     if (entry.is_none()) {
-        const auto& limits     = state->limits;
-        const auto  remaining  = limits.max_total_decompressed_bytes - state->expanded_bytes;
-        const auto  max_output = rstd::min(state->work.available_bytes(),
-                                           rstd::min(limits.max_decompressed_box_bytes, remaining));
-        auto        decoded =
+        const auto remaining  = limits.max_total_decompressed_bytes - expanded_bytes;
+        const auto max_output = rstd::min(work.available_bytes(),
+                                          rstd::min(limits.max_decompressed_box_bytes, remaining));
+        auto       decoded =
             licompto::decode_brotli(box.payload.subslice(usize(4), box.payload.len() - usize(4)),
                                     max_output,
-                                    state->work.allocator());
+                                    work.allocator());
         if (decoded.is_err()) {
             auto error = decoded.unwrap_err();
             if (error.is_LimitExceeded()) return Err(Error::LimitExceeded());
@@ -340,24 +363,42 @@ auto Container::contents(usize index) const& -> JxlResult<slice<u8>> {
             if (error.is_UnexpectedEof()) return Err(Error::UnexpectedEof());
             return Err(Error::InvalidData());
         }
-        state->expanded_bytes += decoded->len();
+        expanded_bytes += decoded->len();
         entry = Some(decoded.unwrap());
     }
     return Ok(entry->as_slice());
+}
+
+auto ContainerState::collect_metadata(usize index) const -> JxlResult<empty> {
+    using limediameta::PacketKind;
+    const auto type = boxes[index].decoded_type;
+    PacketKind kind;
+    if (type == "Exif"_bytes)
+        kind = PacketKind::Exif;
+    else if (type == "xml "_bytes)
+        kind = PacketKind::Xmp;
+    else if (type == "jhgm"_bytes)
+        kind = PacketKind::GainMap;
+    else
+        return Ok(empty {});
+    if (! limits.metadata.wants(kind)) return Ok(empty {});
+
+    auto data = rstd_try(contents(index));
+    if (kind == PacketKind::Exif) data = rstd_try(split_exif(data)).tiff;
+    if (kind == PacketKind::GainMap) data = rstd_try(GainMap::parse(data)).metadata;
+    auto stored = limits.metadata.store(kind, data);
+    if (stored.is_err()) return Err(meta_error(stored.unwrap_err()));
+    return Ok(empty {});
 }
 
 auto Container::exif(usize index, limediameta::Limits limits) const& -> JxlResult<ExifBox> {
     if (state_.is_none()) return Err(Error::InvalidState());
     if (index >= boxes().len() || boxes()[index].decoded_type != "Exif"_bytes)
         return Err(Error::InvalidData());
-    const auto payload = rstd_try(contents(index));
-    if (payload.len() < usize(4)) return Err(Error::InvalidData());
-    const auto offset = be32(payload).as_cast<usize>();
-    if (offset > payload.len() - usize(4)) return Err(Error::InvalidData());
-    const auto data = payload.subslice(usize(4) + offset, payload.len() - usize(4) - offset);
-    auto       exif = limediameta::Exif::parse(data, limits, (*state_)->work.allocator());
+    const auto payload = rstd_try(split_exif(rstd_try(contents(index))));
+    auto       exif = limediameta::Exif::parse(payload.tiff, limits, (*state_)->work.allocator());
     if (exif.is_err()) return Err(meta_error(exif.unwrap_err()));
-    return Ok(ExifBox { payload.subslice(usize(4), offset), exif.unwrap() });
+    return Ok(ExifBox { payload.prefix, exif.unwrap() });
 }
 
 auto Container::gain_map(usize index) const& -> JxlResult<GainMap> {

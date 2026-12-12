@@ -283,6 +283,7 @@ struct DecodeLimits {
     usize max_boxes { 65536 };
     usize max_decompressed_box_bytes { 16 * 1024 * 1024 };
     usize max_total_decompressed_bytes { 64 * 1024 * 1024 };
+    limediameta::Metadata metadata {};
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;

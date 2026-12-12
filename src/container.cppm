@@ -28,6 +28,8 @@ struct ContainerState {
 
     auto append(slice<u8> bytes) -> JxlResult<empty>;
     auto scan(bool closed = true) -> JxlResult<empty>;
+    auto contents(usize index) const -> JxlResult<slice<u8>>;
+    auto collect_metadata(usize index) const -> JxlResult<empty>;
     auto publish_part(const BoxInfo& box) -> JxlResult<empty>;
     auto assemble(usize count, usize size) -> JxlResult<empty>;
 };
