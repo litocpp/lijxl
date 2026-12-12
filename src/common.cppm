@@ -42,6 +42,8 @@ public:
         return Ok(Workspace(budget.unwrap(), allocator.unwrap()));
     }
 
+    auto allocator() const -> SharedAllocator { return allocator_.clone(); }
+
     auto available_bytes() const -> usize {
         const auto stats = budget_.statistics();
         return stats.limit - stats.live_bytes;

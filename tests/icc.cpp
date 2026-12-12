@@ -120,6 +120,38 @@ TEST(JxlIcc, RestoresYcbcrBeforeApplyingOriginalRgbEncoding) {
     EXPECT_EQ(result.bytes(), "\x98\x03\x0e\x00\xc5\x3d"_bytes);
 }
 
+TEST(JxlIcc, DestinationOwnsItsProfileSeparatelyFromTheEmbeddedOne) {
+    auto       decoder = lijxl::Decoder::open(transcoded).unwrap();
+    auto       target  = licolor::icc::ProfileView::parse(gray_icc).unwrap().to_owned().unwrap();
+    const auto address = target.bytes().as_raw_ptr();
+    ASSERT_TRUE(decoder.set_output_color(rstd::move(target)).is_ok());
+    EXPECT_TRUE(decoder.info().grayscale);
+    EXPECT_TRUE(decoder.color_encoding().unwrap().is_gray());
+    EXPECT_EQ(decoder.pixel_icc()->bytes(), gray_icc);
+    EXPECT_EQ(decoder.original_icc()->header().color_space, licolor::icc::rgb_space);
+    auto image = rstd::move(decoder).decode().unwrap();
+    EXPECT_TRUE(decoder.pixel_icc().is_none());
+    EXPECT_TRUE(image.pixel_icc()->bytes().as_raw_ptr() == address);
+    EXPECT_EQ(image.original_icc()->header().color_space, licolor::icc::rgb_space);
+    EXPECT_TRUE(image.color_encoding().unwrap().is_gray());
+    EXPECT_TRUE(image.pixels.format() == licolor::PixelFormat::Gray8);
+    EXPECT_EQ(image.pixels.bytes().len(), 2_usize);
+}
+
+TEST(JxlIcc, OutputExpansionHonorsLimitsAndCanBeRetried) {
+    auto decoder = lijxl::Decoder::open(gray, { .max_output_bytes = 8_usize }).unwrap();
+    EXPECT_TRUE(
+        decoder.set_output_color(lijxl::ColorDescription {}).unwrap_err().is_LimitExceeded());
+    EXPECT_EQ(decoder.pixel_icc()->bytes(), gray_icc);
+    ASSERT_TRUE(
+        decoder.set_output_color({ .transfer_function = lijxl::TransferFunction::Linear }, true)
+            .is_ok());
+    EXPECT_TRUE(decoder.pixel_icc().is_none());
+    EXPECT_EQ(decoder.original_icc()->bytes(), gray_icc);
+    auto frame = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(frame.pixels.bytes(), "\x00\x40\xff"_bytes);
+}
+
 TEST(JxlIcc, RejectsMismatchedProfileChannels) {
     Vec<u8> rgb;
     rgb.extend_from_slice(gray);

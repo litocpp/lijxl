@@ -93,12 +93,14 @@ struct ExtraPlane {
 struct DecodedFrame {
     FrameInfo            info;
     licolor::PixelBuffer pixels;
-    // The first alpha channel is interleaved in pixels. Other channels are full-size gray planes.
+    // CMYK interleaves Black and stores ink coverage. Other formats interleave the first Alpha.
+    // Remaining channels are full-size gray planes in codestream order.
     ::alloc::vec::Vec<ExtraPlane, SharedAllocator> extra_planes;
 };
 
 // Oriented, interleaved color samples followed by all extra channels in codestream order.
 // Values are not clipped or unpremultiplied. Integer samples are scaled by their source maximum.
+// Raw CMY and the Black plane retain JPEG XL polarity (1 means no ink).
 template<typename T>
     requires(rstd::mtp::same_as<T, f32> || rstd::mtp::same_as<T, u16>)
 struct FloatingFrame {
@@ -149,8 +151,18 @@ struct Header {
     ColorDescription original_color {};
     bool             uses_original_color { true };
     ToneMapping      tone_mapping {};
+    // Index of the source Black plane for an embedded CMYK profile.
+    Option<usize>            black_channel {};
+    bool                     black_is_wide {};
+    Option<ColorDescription> output_color {};
+
+    auto is_cmyk() const noexcept -> bool { return uses_original_color && black_channel.is_some(); }
+    auto interleaved_extra() const noexcept -> Option<usize> {
+        return is_cmyk() ? black_channel : alpha_channel;
+    }
 
     auto pixel_color() const noexcept -> ColorDescription {
+        if (output_color.is_some()) return *output_color;
         auto color              = uses_original_color ? original_color : ColorDescription {};
         color.transfer_function = transfer_function;
         color.gamma             = gamma;
@@ -162,7 +174,7 @@ struct Header {
         return source_orientation > u8(4) ? width : height;
     }
 
-    // Integer output uses 16 bits for floating point or wider than 8-bit color or alpha.
+    // Integer output uses 16 bits if any interleaved component is floating point or wider than 8 bits.
     auto pixel_format() const noexcept -> licolor::PixelFormat;
 
     // Use color_encoding() for channel-dependent ICC curves or the HLG display transform.
@@ -172,15 +184,18 @@ struct Header {
 struct Image {
     Header               header;
     licolor::PixelBuffer pixels;
-    // An embedded profile describes the source. XYB decodes to linear sRGB or linear gray.
+    // The embedded profile describes the source even when the output has been converted.
     Option<licolor::icc::Profile>                        profile {};
     FrameInfo                                            frame {};
     ::alloc::vec::Vec<ExtraChannelInfo, SharedAllocator> extra_channels {};
     ::alloc::vec::Vec<ExtraPlane, SharedAllocator>       extra_planes {};
+    Option<licolor::icc::Profile>                        output_profile {};
 
     auto original_icc() const& noexcept [[clang::lifetimebound]]
     -> Option<licolor::icc::ProfileView>;
     auto original_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
+    auto pixel_icc() const& noexcept [[clang::lifetimebound]] -> Option<licolor::icc::ProfileView>;
+    auto pixel_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
     auto color_encoding(SharedAllocator allocator = {}) const -> JxlResult<licolor::ColorEncoding>;
 };
 
@@ -239,9 +254,18 @@ public:
     auto original_icc() const& noexcept [[clang::lifetimebound]]
     -> Option<licolor::icc::ProfileView>;
     auto original_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
+    auto pixel_icc() const& noexcept [[clang::lifetimebound]] -> Option<licolor::icc::ProfileView>;
+    auto pixel_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
     // Describes the decoded pixels, including the linear output of XYB with embedded ICC.
     auto color_encoding(SharedAllocator allocator = {}) const -> JxlResult<licolor::ColorEncoding>;
-    // In codestream order. Spot colors remain separate from the base image.
+    // Set a gray or RGB destination before reading the preview or any frames.
+    auto set_output_color(ColorDescription color, bool grayscale = false) & -> JxlResult<empty>;
+    auto set_output_color(licolor::icc::Profile    profile,
+                          licolor::RenderingIntent intent =
+                              licolor::RenderingIntent::RelativeColorimetric) & -> JxlResult<empty>;
+    // Off by default. Rendering preserves the original spot planes.
+    auto set_render_spot_colors(bool enabled) & -> JxlResult<empty>;
+    // In codestream order.
     auto extra_channels() const& noexcept [[clang::lifetimebound]] -> slice<ExtraChannelInfo>;
     auto extra_channels() const&& -> slice<ExtraChannelInfo> = delete;
 

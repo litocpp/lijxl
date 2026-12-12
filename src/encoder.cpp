@@ -230,7 +230,8 @@ struct Raster {
 
 auto encode(licolor::PixelView input, EncodeOptions options, SharedAllocator allocator)
     -> JxlResult<EncodedImage> {
-    if (input.format == licolor::PixelFormat::Cmyk8) return Err(Error::Unsupported());
+    if (input.format == licolor::PixelFormat::Cmyk8 || input.format == licolor::PixelFormat::Cmyk16)
+        return Err(Error::Unsupported());
     if (input.validate().is_err()) return Err(Error::InvalidData());
     const auto   layout = licolor::pixel_layout(input.format);
     const Header header { input.width,

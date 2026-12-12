@@ -567,11 +567,22 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
         auto profile = licolor::icc::Profile::from_bytes(rstd::move(bytes), work.available_bytes());
         if (profile.is_err()) return Err(color_error(profile.unwrap_err()));
         const auto space = profile->view().header().color_space;
-        const auto expected =
-            metadata.header.grayscale ? licolor::icc::gray_space : licolor::icc::rgb_space;
-        if (space != licolor::icc::rgb_space && space != licolor::icc::gray_space)
-            return Err(Error::Unsupported());
-        if (space != expected) return Err(Error::InvalidData());
+        if (space == licolor::icc::cmyk_space) {
+            if (header.grayscale || metadata.xyb) return Err(Error::InvalidData());
+            for (usize i {}; i < metadata.extra.len(); ++i) {
+                const auto& channel = metadata.extra[i];
+                if (channel.type != ExtraChannelType::Black) continue;
+                if (header.black_channel.is_some()) return Err(Error::InvalidData());
+                header.black_channel = Some(i);
+                header.black_is_wide = channel.pixel_format() == licolor::PixelFormat::Gray16;
+            }
+            if (header.black_channel.is_none()) return Err(Error::InvalidData());
+        } else {
+            if (space != licolor::icc::rgb_space && space != licolor::icc::gray_space)
+                return Err(Error::Unsupported());
+            if (header.grayscale != (space == licolor::icc::gray_space))
+                return Err(Error::InvalidData());
+        }
         color.rendering_intent = static_cast<licolor::RenderingIntent>(
             profile->view().header().rendering_intent.to_primitive());
         parsed.profile = Some(profile.unwrap());

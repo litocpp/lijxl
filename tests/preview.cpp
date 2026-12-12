@@ -48,6 +48,21 @@ TEST(JxlPreview, ReturnsAnIndependentOrientedImageOnce) {
               "\x18\x35\x52\x6f\x11\x2e\x4b\x68"_bytes);
 }
 
+TEST(JxlPreview, UsesTheSelectedDestinationForPreviewAndImage) {
+    auto decoder = lijxl::Decoder::open(oriented).unwrap();
+    ASSERT_TRUE(decoder.set_output_color({}, true).is_ok());
+    auto preview = decoder.preview().unwrap().unwrap();
+    EXPECT_TRUE(preview.pixels.format() == licolor::PixelFormat::GrayAlpha8);
+    EXPECT_EQ(preview.pixels.bytes().len(), 12_usize);
+    EXPECT_EQ(preview.pixels.bytes()[1_usize], 0x61_u8);
+    EXPECT_TRUE(
+        decoder.set_output_color(lijxl::ColorDescription {}).unwrap_err().is_InvalidState());
+    auto main = decoder.next_frame().unwrap().unwrap();
+    EXPECT_TRUE(main.pixels.format() == licolor::PixelFormat::GrayAlpha8);
+    EXPECT_EQ(main.pixels.bytes().len(), 4_usize);
+    EXPECT_EQ(main.pixels.bytes()[1_usize], main_pixels[3_usize]);
+}
+
 TEST(JxlPreview, SkipsAbsentOrUnrequestedPreviews) {
     constexpr auto absent  = "\xff\x0a\x08\x00\x00\x58\x60\x4d\x08\x08\x10\x00\x60\x00\x4b\x18"
                              "\x8b\x0d\x42\x0a\x06\x63\x0c\xb5\xaa\xfe\xff\x67\xf1\x9a\x97\xbd"

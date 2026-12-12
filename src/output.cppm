@@ -69,8 +69,8 @@ void write_region(unsigned              left,
                  });
 }
 
-auto float_channels(const Metadata& metadata) -> usize {
-    return (metadata.header.grayscale ? usize(1) : usize(3)) + metadata.extra.len();
+auto float_channels(const Header& header, slice<ExtraChannelInfo> extra) -> usize {
+    return (header.grayscale ? usize(1) : usize(3)) + extra.len();
 }
 
 auto write_planes(slice<Plane>          planes,
@@ -119,11 +119,10 @@ auto write_planes(slice<Plane>          planes,
     return Ok(empty {});
 }
 
-auto validate_canvas(const Surface& image, const Metadata& metadata) -> JxlResult<empty> {
-    const auto& header = metadata.header;
+auto validate_canvas(const Surface& image, const Header& header, slice<ExtraChannelInfo> extra)
+    -> JxlResult<empty> {
     if (image.width != header.coded_width().to_primitive() ||
-        image.height != header.coded_height().to_primitive() ||
-        image.extra.len() != metadata.extra.len())
+        image.height != header.coded_height().to_primitive() || image.extra.len() != extra.len())
         return Err(Error::InvalidData());
     const auto area = usize(image.width) * usize(image.height);
     if (image.colors.len() != area) return Err(Error::InvalidData());
@@ -132,23 +131,67 @@ auto validate_canvas(const Surface& image, const Metadata& metadata) -> JxlResul
     return Ok(empty {});
 }
 
+struct OutputMapping {
+    Option<licolor::ColorTransform> transform {};
+    bool                            render_spots {};
+
+    auto color_at(const Surface&          image,
+                  const Header&           header,
+                  slice<ExtraChannelInfo> extra,
+                  usize                   index,
+                  bool                    integer) const -> array<float, 4> {
+        const auto&     base = image.colors[index];
+        array<float, 4> pixel { base[usize()], base[usize(1)], base[usize(2)], 0.f };
+        if (render_spots) {
+            for (usize i {}; i < extra.len(); ++i) {
+                if (extra[i].type != ExtraChannelType::SpotColor) continue;
+                const auto& spot = extra[i].spot_color;
+                const float mix  = spot[usize(3)].to_primitive() * image.extra[i][index];
+                for (usize c {}; c < usize(3); ++c)
+                    pixel[c] = mix * spot[c].to_primitive() + (1.0f - mix) * pixel[c];
+            }
+        }
+        const bool associated = header.alpha && extra[*header.alpha_channel].alpha_premultiplied;
+        float      alpha      = 1.0f;
+        if (associated && (integer || transform.is_some())) {
+            alpha             = image.extra[*header.alpha_channel][index];
+            const float scale = 1.0f / rstd::cmp::max(alpha, 1.0f / (1u << 26));
+            for (auto& value : pixel) value *= scale;
+        }
+        if (header.black_channel.is_some() && (integer || transform.is_some())) {
+            pixel[usize(3)] = image.extra[*header.black_channel][index];
+            for (auto& value : pixel) value = 1.0f - value;
+        }
+        if (transform.is_none()) return pixel;
+        const auto result = transform->apply_channels({ f64(pixel[usize()]),
+                                                        f64(pixel[usize(1)]),
+                                                        f64(pixel[usize(2)]),
+                                                        f64(pixel[usize(3)]) });
+        for (usize c {}; c < transform->destination_channels(); ++c) {
+            pixel[c] = result[c].as_cast<f32>().to_primitive();
+            if (associated && ! integer) pixel[c] *= alpha;
+        }
+        return pixel;
+    }
+};
+
 template<typename T>
-auto fits_float_output(const Metadata& metadata, usize limit) -> bool {
-    const auto& header = metadata.header;
+auto fits_float_output(const Header& header, slice<ExtraChannelInfo> extra, usize limit) -> bool {
     return usize(header.width.to_primitive()) <= limit / usize(sizeof(typename T::Sample)) /
-                                                     float_channels(metadata) /
+                                                     float_channels(header, extra) /
                                                      usize(header.height.to_primitive());
 }
 
 template<typename T>
-auto write_float_canvas(const Surface&  image,
-                        const Metadata& metadata,
-                        FrameInfo       info,
-                        SharedAllocator output) -> JxlResult<T> {
+auto write_float_canvas(const Surface&          image,
+                        const Header&           header,
+                        slice<ExtraChannelInfo> extra,
+                        const OutputMapping&    mapping,
+                        FrameInfo               info,
+                        SharedAllocator         output) -> JxlResult<T> {
     using Sample = typename T::Sample;
-    rstd_try(validate_canvas(image, metadata));
-    const auto&    header   = metadata.header;
-    const auto     channels = float_channels(metadata);
+    rstd_try(validate_canvas(image, header, extra));
+    const auto     channels = float_channels(header, extra);
     const auto     colors   = channels - image.extra.len();
     const auto     size     = image.colors.len() * channels;
     Buffer<Sample> samples(rstd::move(output));
@@ -170,20 +213,21 @@ auto write_float_canvas(const Surface&  image,
                  usize(header.width.to_primitive()) * channels,
                  channels,
                  [&](usize i, usize dest) {
-                     for (usize c {}; c < colors; ++c)
-                         samples[dest++] = convert(image.colors[i][c]);
+                     const auto pixel = mapping.color_at(image, header, extra, i, false);
+                     for (usize c {}; c < colors; ++c) samples[dest++] = convert(pixel[c]);
                      for (const auto& plane : image.extra) samples[dest++] = convert(plane[i]);
                  });
     return Ok(T { rstd::move(info), header.width, header.height, channels, rstd::move(samples) });
 }
 
-auto write_canvas(const Surface& image, const Metadata& metadata, DecodedFrame& output)
-    -> JxlResult<empty> {
-    rstd_try(validate_canvas(image, metadata));
-    const auto& header     = metadata.header;
-    const auto  colors     = header.grayscale ? usize(1) : usize(3);
-    const auto  alpha      = header.alpha_channel.is_some() ? *header.alpha_channel : usize();
-    const bool  associated = header.alpha && metadata.extra[alpha].alpha_premultiplied;
+auto write_canvas(const Surface&          image,
+                  const Header&           header,
+                  slice<ExtraChannelInfo> extra,
+                  const OutputMapping&    mapping,
+                  DecodedFrame&           output) -> JxlResult<empty> {
+    rstd_try(validate_canvas(image, header, extra));
+    const auto      colors = header.grayscale ? usize(1) : header.is_cmyk() ? usize(4) : usize(3);
+    array<float, 4> pixel {};
     write_region(0,
                  0,
                  image.width,
@@ -191,11 +235,10 @@ auto write_canvas(const Surface& image, const Metadata& metadata, DecodedFrame& 
                  header,
                  output.pixels.view_mut(),
                  [&](usize i, usize c, unsigned target) {
-                     if (c == colors) return quantize(image.extra[alpha][i], target);
-                     auto value = image.colors[i][c];
-                     if (associated)
-                         value *= 1.0f / rstd::cmp::max(image.extra[alpha][i], 1.0f / (1u << 26));
-                     return quantize(value, target);
+                     if (c == colors)
+                         return quantize(image.extra[*header.alpha_channel][i], target);
+                     if (c == usize()) pixel = mapping.color_at(image, header, extra, i, true);
+                     return quantize(pixel[c], target);
                  });
     for (auto& plane : output.extra_planes) {
         const auto& source = image.extra[plane.channel_index];

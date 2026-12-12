@@ -301,4 +301,7 @@ TEST(Jxl, EnforcesExactEncodedSizeAndValidViews) {
     EXPECT_TRUE(invalid.unwrap_err().is_InvalidData());
     auto cmyk = lijxl::encode({ u32(1), u32(1), Format::Cmyk8, usize(4), rgb_pixels });
     EXPECT_TRUE(cmyk.unwrap_err().is_Unsupported());
+    EXPECT_TRUE(lijxl::encode({ u32(1), u32(1), Format::Cmyk16, usize(8), rgb_pixels })
+                    .unwrap_err()
+                    .is_Unsupported());
 }

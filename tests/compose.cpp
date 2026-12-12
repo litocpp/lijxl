@@ -104,3 +104,24 @@ TEST(JxlCompose, FloatFramesKeepSourceAlphaAssociation) {
 TEST(JxlCompose, ReusesReferenceSlotsForAllBlendModesWithoutAlpha) {
     EXPECT_TRUE(matches_frames(modes, modes_pixels, usize(2)));
 }
+
+TEST(JxlCompose, OutputConversionDoesNotChangeSavedReferences) {
+    auto source = lijxl::Decoder::open(modes).unwrap();
+    auto target = lijxl::Decoder::open(modes).unwrap();
+    ASSERT_TRUE(
+        target.set_output_color({ .transfer_function = lijxl::TransferFunction::Linear }).is_ok());
+    auto transform = licolor::ColorTransform::make(source.color_encoding().unwrap(),
+                                                   target.color_encoding().unwrap())
+                         .unwrap();
+    for (usize n {}; n < 5_usize; ++n) {
+        auto raw       = source.next_frame_f32().unwrap().unwrap();
+        auto converted = target.next_frame_f32().unwrap().unwrap();
+        ASSERT_EQ(converted.channels, 3_usize);
+        for (usize i {}; i < raw.samples.len(); ++i) {
+            const auto color = transform.apply({ raw.samples[i].as_cast<f64>(), f64(), f64() });
+            for (usize c {}; c < 3_usize; ++c)
+                EXPECT_EQ(converted.samples[i * 3_usize + c], color[c].as_cast<f32>());
+        }
+    }
+    EXPECT_TRUE(target.next_frame_f32().unwrap().is_none());
+}
