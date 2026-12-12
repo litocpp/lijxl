@@ -186,10 +186,14 @@ struct Opsin {
                                           0.145f };
 };
 
+using UpsampleKernel = array<float, 25>;
+
 struct Metadata {
-    Header header;
-    bool   xyb {};
-    Opsin  opsin;
+    Header                          header;
+    bool                            xyb {};
+    Opsin                           opsin;
+    slice<ExtraChannelInfo>         extra {};
+    array<slice<UpsampleKernel>, 3> upsampling_weights {};
 };
 
 struct Passes {
@@ -246,12 +250,62 @@ auto madd(float a, float b, float c) noexcept -> float {
 
 using FilterPixel = array<float, 3>;
 
+struct Chroma {
+    unsigned hshift {}, vshift {};
+    auto     subsampled() const -> bool { return hshift || vshift; }
+    auto     width(unsigned size) const -> unsigned { return ((size - 1) >> hshift) + 1; }
+    auto     height(unsigned size) const -> unsigned { return ((size - 1) >> vshift) + 1; }
+};
+
+struct Blend {
+    unsigned mode {}, source {}, alpha {};
+    bool     clamp {};
+};
+
+struct Patch {
+    unsigned source {}, sx {}, sy {}, width {}, height {}, x {}, y {};
+};
+
+struct Surface {
+    unsigned              width {}, height {};
+    Buffer<FilterPixel>   colors;
+    Buffer<Buffer<float>> extra;
+    bool                  before_color {};
+};
+
+struct SplinePoint {
+    float x {}, y {};
+};
+
+struct Spline {
+    SplinePoint                start;
+    Buffer<SplinePoint>        points;
+    array<array<float, 32>, 4> dct {};
+};
+
 struct FrameTarget {
+    Buffer<Spline>                splines;
+    float                         spline_x {}, spline_b { 1 };
     licolor::PixelViewMut         output {};
     array<Buffer<FilterPixel>, 4> pyramid {};
+    array<Surface, 4>             references {};
+    Buffer<Patch>                 patches;
+    Buffer<Blend>                 patch_blends;
+    Surface                       rendered {};
+    Surface                       pending_reference {};
+    bool                          direct {};
 };
 
 struct Frame {
+    Chroma            chroma {};
+    unsigned          upsampling_shift {}, output_width {}, output_height {};
+    int               x0 {}, y0 {};
+    Blend             blend {};
+    Buffer<Blend>     extra_blend;
+    Buffer<unsigned>  extra_shifts;
+    bool              patches {}, splines {}, reference_only {}, save_before {};
+    unsigned          save_as {};
+    FrameInfo         info {};
     Metadata          metadata;
     unsigned          dc_level {};
     bool              use_dc {};
@@ -260,11 +314,18 @@ struct Frame {
     float             x_multiplier { 1 }, b_multiplier { 1 };
     LoopFilter        filter;
     Buffer<slice<u8>> sections;
+
+    auto can_reference() const -> bool {
+        return ! info.is_last && ! dc_level && (info.duration == u32() || save_as != 0);
+    }
+    auto displayed() const -> bool { return info.is_last || info.duration != u32(); }
 };
 
 struct ParsedMetadata {
-    Metadata                      image;
-    Option<licolor::icc::Profile> profile;
+    Metadata                         image;
+    Option<licolor::icc::Profile>    profile;
+    Buffer<ExtraChannelInfo>         extra;
+    array<Buffer<UpsampleKernel>, 3> weights {};
 };
 
 auto color_error(licolor::icc::Error error) -> Error {

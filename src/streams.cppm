@@ -6,6 +6,7 @@ import :common;
 import :entropy;
 import :predict;
 import :planes;
+import :channels;
 import :transforms;
 import :output;
 
@@ -96,19 +97,23 @@ struct ModularImage {
         const auto   width  = header.coded_width().to_primitive();
         const auto   height = header.coded_height().to_primitive();
         const auto   colors = header.grayscale && ! frame.metadata.xyb ? 1u : 3u;
+        const auto   extra  = static_cast<unsigned>(frame.metadata.extra.len().to_primitive());
         ModularImage image;
         if (rstd_try(bits.read(1))) {
-            const auto samples = rstd::uint64_t(width) * height * (colors + unsigned(header.alpha));
+            const auto pixels =
+                rstd::cmp::min(rstd::uint64_t(1u << 26), rstd::uint64_t(width) * height);
+            const auto samples = pixels * (colors + extra);
             const auto limit   = rstd::cmp::min(rstd::uint64_t(1u << 22), 1024 + samples / 16);
             image.tree         = Some(rstd_try(PredictionTree::read(bits, usize(limit), work)));
         }
-        const auto components = (frame.modular ? colors : 0u) + unsigned(header.alpha);
+        const auto first_extra = frame.modular ? colors : 0u;
+        const auto components  = first_extra + extra;
         if (! components) return Ok(rstd::move(image));
         image.full = rstd_try(Planes::make(components, work));
-        for (auto& p : image.full.channels) {
-            p.width  = width;
-            p.height = height;
-        }
+        for (unsigned c = 0; c < first_extra; ++c)
+            image.full.channels[usize(c)] = color_layout(frame, usize(c));
+        for (unsigned c = 0; c < extra; ++c)
+            image.full.channels[usize(first_extra + c)] = rstd_try(extra_layout(frame, usize(c)));
         image.global = rstd_try(Group::read(bits, image.full, work));
         image.first  = usize(image.full.meta);
         while (image.first < image.full.channels.len()) {

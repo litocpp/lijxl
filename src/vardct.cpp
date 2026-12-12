@@ -29,14 +29,12 @@ struct Reconstruction {
     Buffer<FilterPixel>  colors;
 
     auto draw(const DctBlock& block, unsigned bx, unsigned by) -> JxlResult<empty> {
-        const auto strategy = block.strategy;
-        const auto count    = usize(strategy.size());
-        const auto width    = frame.metadata.header.coded_width().to_primitive();
-        const auto height   = frame.metadata.header.coded_height().to_primitive();
-        const auto stride   = strategy.width() * 8;
-        const auto rows     = rstd::min(strategy.height() * 8, height - by * 8);
-        const auto columns  = rstd::min(stride, width - bx * 8);
-        const auto offset   = low.index(bx, by);
+        const auto          strategy = block.strategy;
+        const auto          count    = usize(strategy.size());
+        const auto          width    = frame.metadata.header.coded_width().to_primitive();
+        const auto          height   = frame.metadata.header.coded_height().to_primitive();
+        const auto          stride   = strategy.width() * 8;
+        const BlockPosition pos(bx, by, frame.chroma);
         quant.dequantize(strategy,
                          block.quant,
                          frame.x_multiplier,
@@ -47,14 +45,24 @@ struct Reconstruction {
                          coefficients.as_slice(),
                          dequantized.deref_mut());
         for (usize c {}; c < usize(3); ++c) {
-            const auto dc = low.dc[c].as_slice();
+            const bool luma = c == usize(1);
+            if (! luma && ! pos.has_chroma) continue;
+            const auto x0 = luma ? pos.x : pos.cx;
+            const auto y0 = luma ? pos.y : pos.cy;
+            const auto w  = luma ? width : frame.chroma.width(width);
+            const auto h  = luma ? height : frame.chroma.height(height);
+            if (x0 * 8 >= w || y0 * 8 >= h) continue;
+            const auto columns = rstd::min(stride, w - x0 * 8);
+            const auto rows    = rstd::min(strategy.height() * 8, h - y0 * 8);
+            const auto dc      = low.dc[c].as_slice();
+            const auto offset  = usize(y0) * usize(low.plane_width(c)) + usize(x0);
             rstd_try(inverse.transform(strategy,
                                        dequantized.deref_mut().subslice(c * count, count),
                                        dc.subslice(offset, dc.len() - offset),
-                                       low.width,
+                                       low.plane_width(c),
                                        samples.deref_mut()));
             for (unsigned y = 0; y < rows; ++y) {
-                auto dest = usize(by * 8 + y) * usize(width) + usize(bx * 8);
+                auto dest = usize(y0 * 8 + y) * usize(width) + usize(x0 * 8);
                 for (unsigned x = 0; x < columns; ++x)
                     colors[dest++][c] = samples[usize(y * stride + x)];
             }
@@ -76,17 +84,21 @@ struct Reconstruction {
             for (unsigned x = 0; x < rect.width; ++x) {
                 const auto& block = low.blocks[low.index(rect.left + x, rect.top + y)];
                 if (! block.quant) continue;
+                const BlockPosition pos(x, y, frame.chroma);
+                // AC context uses the channel column in the current luma row.
+                const auto chroma_quant =
+                    low.blocks[low.index(rect.left + pos.cx, rect.top + y)].quant;
                 auto buffer =
                     coefficients.deref_mut().subslice(usize(), usize(3 * block.strategy.size()));
                 for (auto& v : buffer) v = 0;
                 for (usize i {}; i < passes.len(); ++i)
                     rstd_try(readers[i].block(sections[i],
                                               contexts,
-                                              x,
-                                              y,
+                                              pos,
                                               block.strategy,
                                               block.dc_context,
                                               block.quant,
+                                              chroma_quant,
                                               frame.grid.passes.shifts[i],
                                               buffer));
                 rstd_try(draw(block, rect.left + x, rect.top + y));
@@ -149,29 +161,34 @@ auto decode_groups(Bits&                bits,
 
 struct RasterData {
     Buffer<FilterPixel> colors;
-    Buffer<Plane>       alpha;
+    Buffer<Plane>       extra;
     Buffer<float>       slopes;
 };
 
-auto read_raster(const Frame& frame, const FrameTarget& target, Workspace& work)
+auto read_raster(const Frame& frame, FrameTarget& target, Workspace& work)
     -> JxlResult<RasterData> {
     const auto& header = frame.metadata.header;
     const auto& grid   = frame.grid;
     const auto  depth  = header.bits_per_sample.to_primitive();
     Bits        bits(frame.sections[usize()]);
-    const auto  weights  = rstd_try(Quantization::read_dc(bits));
-    auto        quant    = rstd_try(Quantization::read(bits, weights));
-    const auto  contexts = rstd_try(BlockContexts::read(bits, work));
-    const auto  model    = rstd_try(Correlation::read(bits));
-    auto        modular  = rstd_try(ModularImage::read(bits, frame, work));
-    const bool  single   = frame.sections.len() == usize(1);
-    if (! single && (modular.has_samples || ! header.alpha)) rstd_try(finish_section(bits, true));
+    rstd_try(read_features(bits, frame, target, work));
+    const auto weights  = rstd_try(Quantization::read_dc(bits));
+    auto       quant    = rstd_try(Quantization::read(bits, weights));
+    const auto contexts = rstd_try(BlockContexts::read(bits, work));
+    const auto model    = rstd_try(Correlation::read(bits));
+    target.spline_x     = model.x;
+    target.spline_b     = model.b;
+    auto       modular  = rstd_try(ModularImage::read(bits, frame, work));
+    const bool single   = frame.sections.len() == usize(1);
+    if (! single && (modular.has_samples || frame.metadata.extra.is_empty()))
+        rstd_try(finish_section(bits, true));
     Tiles tiles { frame, modular, work };
     rstd_try(tiles.prepare());
-    auto low = rstd_try(LowFrequency::make(header, frame.filter, work));
+    auto low = rstd_try(LowFrequency::make(frame, work));
     if (frame.use_dc) {
         const auto& source = target.pyramid[usize(frame.dc_level)];
-        if (source.len() != low.blocks.len()) return Err(Error::InvalidData());
+        if (frame.chroma.subsampled() || source.len() != low.blocks.len())
+            return Err(Error::InvalidData());
         for (usize i {}; i < source.len(); ++i)
             for (usize c {}; c < usize(3); ++c) low.dc[c][i] = source[i][c];
     }
@@ -204,7 +221,7 @@ auto read_raster(const Frame& frame, const FrameTarget& target, Workspace& work)
 auto decode_vardct(const Frame& frame, FrameTarget& target, Workspace& work) -> JxlResult<empty> {
     auto raster = rstd_try(read_raster(frame, target, work));
     return render(rstd::move(raster.colors),
-                  raster.alpha.as_slice(),
+                  raster.extra.as_slice(),
                   frame,
                   raster.slopes.as_slice(),
                   target,

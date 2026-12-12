@@ -37,6 +37,53 @@ enum class TransferFunction
     Icc
 };
 
+// A frame lasts duration * ticks_per_second_denominator / ticks_per_second_numerator seconds.
+struct Animation {
+    u32  ticks_per_second_numerator {}, ticks_per_second_denominator {};
+    u32  loops {}; // Zero repeats indefinitely.
+    bool have_timecodes {};
+};
+
+enum class ExtraChannelType
+{
+    Alpha,
+    Depth,
+    SpotColor,
+    SelectionMask,
+    Black,
+    Cfa,
+    Thermal,
+    Optional = 16
+};
+
+struct ExtraChannelInfo {
+    ExtraChannelType type { ExtraChannelType::Alpha };
+    u8               bits_per_sample { 8 }, dim_shift {};
+    // Source association. Decoded pixels use straight alpha.
+    bool                                   alpha_premultiplied {};
+    array<f32, 4>                          spot_color {};
+    u32                                    cfa_channel {};
+    ::alloc::vec::Vec<u8, SharedAllocator> name;
+};
+
+struct FrameInfo {
+    u32                                    duration {}, timecode {};
+    bool                                   is_last { true };
+    ::alloc::vec::Vec<u8, SharedAllocator> name;
+};
+
+struct ExtraPlane {
+    usize                channel_index {};
+    licolor::PixelBuffer pixels;
+};
+
+struct DecodedFrame {
+    FrameInfo            info;
+    licolor::PixelBuffer pixels;
+    // The first alpha channel is interleaved in pixels. Other channels are full-size gray planes.
+    ::alloc::vec::Vec<ExtraPlane, SharedAllocator> extra_planes;
+};
+
 struct Header {
     // Dimensions match the displayed pixels after applying source_orientation.
     u32              width {}, height {};
@@ -46,7 +93,9 @@ struct Header {
     u8               source_orientation { 1 };
     TransferFunction transfer_function { TransferFunction::Srgb };
     // For Gamma the encoding exponent is gamma / 10,000,000. Zero otherwise.
-    u32 gamma {};
+    u32               gamma {};
+    Option<Animation> animation {};
+    Option<usize>     alpha_channel {};
 
     auto coded_width() const noexcept -> u32 { return source_orientation > u8(4) ? height : width; }
     auto coded_height() const noexcept -> u32 {
@@ -64,7 +113,10 @@ struct Image {
     Header               header;
     licolor::PixelBuffer pixels;
     // An embedded profile describes the source. XYB decodes to linear sRGB or linear gray.
-    Option<licolor::icc::Profile> profile {};
+    Option<licolor::icc::Profile>                        profile {};
+    FrameInfo                                            frame {};
+    ::alloc::vec::Vec<ExtraChannelInfo, SharedAllocator> extra_channels {};
+    ::alloc::vec::Vec<ExtraPlane, SharedAllocator>       extra_planes {};
 
     auto original_icc() const& noexcept [[clang::lifetimebound]]
     -> Option<licolor::icc::ProfileView>;
@@ -74,9 +126,11 @@ struct Image {
 
 struct DecodeLimits {
     usize max_input_bytes { 256 * 1024 * 1024 };
+    // Per displayed frame, including all returned extra planes.
     usize max_output_bytes { 256 * 1024 * 1024 };
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_icc_bytes { 16 * 1024 * 1024 };
+    usize max_frames { 65536 }; // Includes hidden reference and DC frames.
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
@@ -127,9 +181,18 @@ public:
     auto original_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
     // Describes the decoded pixels, including the linear output of XYB with embedded ICC.
     auto color_encoding(SharedAllocator allocator = {}) const -> JxlResult<licolor::ColorEncoding>;
+    // In codestream order. Spot colors remain separate from the base image.
+    auto extra_channels() const& noexcept [[clang::lifetimebound]] -> slice<ExtraChannelInfo>;
+    auto extra_channels() const&& -> slice<ExtraChannelInfo> = delete;
+
+    // Returns an owned, oriented canvas. None marks the end of one playthrough.
+    // A frame error stops decoding. Metadata stays available until the decoder is consumed.
+    auto next_frame(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
+    // Consumes the decoder and returns the next displayed frame with the global metadata.
     auto decode(SharedAllocator output = {}) && -> JxlResult<Image>;
 };
 
+// Returns the first displayed frame. Use Decoder::next_frame to read the entire animation.
 auto decode(slice<u8> input, DecodeLimits limits = {}, SharedAllocator allocator = {})
     -> JxlResult<Image>;
 

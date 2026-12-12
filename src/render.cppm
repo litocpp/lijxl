@@ -4,6 +4,9 @@ module lijxl:render;
 import lijxl;
 import :common;
 import :filter;
+import :compose;
+import :channels;
+import :splines;
 import :output;
 import :predict;
 
@@ -49,8 +52,102 @@ auto undo_opsin(mut_ref<FilterPixel[]> pixels, const Metadata& metadata) -> JxlR
     return Ok(empty {});
 }
 
+auto read_features(Bits& bits, const Frame& frame, FrameTarget& target, Workspace& work)
+    -> JxlResult<empty> {
+    if (frame.patches) rstd_try(read_patches(bits, frame, target, work));
+    if (frame.splines) rstd_try(read_splines(bits, frame, target, work));
+    return Ok(empty {});
+}
+
+auto expand_surface(Surface& image, const Frame& frame, Workspace& work) -> JxlResult<empty> {
+    const auto shift = frame.upsampling_shift;
+    const auto w = frame.output_width, h = frame.output_height;
+    if (! shift) return Ok(empty {});
+    if (usize(w) > usize::MAX / usize(h)) return Err(Error::LimitExceeded());
+    auto colors = rstd_try(work.make<FilterPixel>(usize(w) * usize(h)));
+    for (usize c {}; c < usize(3); ++c)
+        rstd_try(upsample(
+            frame,
+            shift,
+            w,
+            h,
+            [&](usize i) {
+                return image.colors[i][c];
+            },
+            [&](usize i, float value) {
+                colors[i][c] = value;
+            }));
+    image.colors = rstd::move(colors);
+    if (! separate_upsampling(frame)) {
+        for (auto& plane : image.extra) {
+            auto output = rstd_try(work.make<float>(usize(w) * usize(h)));
+            rstd_try(upsample(
+                frame,
+                shift,
+                w,
+                h,
+                [&](usize i) {
+                    return plane[i];
+                },
+                [&](usize i, float value) {
+                    output[i] = value;
+                }));
+            plane = rstd::move(output);
+        }
+    }
+    image.width  = w;
+    image.height = h;
+    return Ok(empty {});
+}
+
+auto copy_surface(const Surface& image, Workspace& work) -> JxlResult<Surface> {
+    Surface copy { image.width, image.height };
+    copy.colors = rstd_try(work.reserve<FilterPixel>(image.colors.len()));
+    copy.colors.extend_from_slice(image.colors.as_slice());
+    copy.extra = rstd_try(work.reserve<Buffer<float>>(image.extra.len()));
+    for (const auto& plane : image.extra) {
+        auto samples = rstd_try(work.reserve<float>(plane.len()));
+        samples.extend_from_slice(plane.as_slice());
+        copy.extra.push(rstd::move(samples));
+    }
+    return Ok(rstd::move(copy));
+}
+
+void upsample_chroma(Buffer<FilterPixel>& colors, const Frame& frame) {
+    if (! frame.chroma.subsampled()) return;
+    const auto width    = frame.metadata.header.coded_width().to_primitive();
+    const auto height   = frame.metadata.header.coded_height().to_primitive();
+    auto       neighbor = [](unsigned pixel, unsigned length) {
+        const auto src = pixel / 2;
+        if (pixel & 1) return rstd::min(src + 1, (length - 1) / 2);
+        return src ? src - 1 : 0u;
+    };
+    auto interpolate = [&](usize dest, usize src, usize other) {
+        for (auto c : { usize(), usize(2) }) {
+            colors[dest][c] = madd(0.25f, colors[other][c], 0.75f * colors[src][c]);
+        }
+    };
+    // Chroma is packed into the top left. Expand backwards to preserve unread samples.
+    if (frame.chroma.hshift) {
+        const auto rows = frame.chroma.height(height);
+        for (unsigned y = 0; y < rows; ++y) {
+            const auto row = usize(y) * usize(width);
+            for (unsigned x = width; x-- > 0;)
+                interpolate(row + usize(x), row + usize(x / 2), row + usize(neighbor(x, width)));
+        }
+    }
+    if (frame.chroma.vshift) {
+        for (unsigned y = height; y-- > 0;) {
+            auto dest  = usize(y) * usize(width);
+            auto src   = usize(y / 2) * usize(width);
+            auto other = usize(neighbor(y, height)) * usize(width);
+            for (unsigned x = 0; x < width; ++x) interpolate(dest++, src++, other++);
+        }
+    }
+}
+
 auto render(Buffer<FilterPixel> colors,
-            slice<Plane>        alpha,
+            slice<Plane>        extra,
             const Frame&        frame,
             slice<float>        slopes,
             FrameTarget&        target,
@@ -59,21 +156,40 @@ auto render(Buffer<FilterPixel> colors,
     const auto& header   = metadata.header;
     const auto  width    = header.coded_width().to_primitive(),
                 height   = header.coded_height().to_primitive();
-    auto        pixels =
+    upsample_chroma(colors, frame);
+    auto pixels =
         rstd_try(apply_filters(rstd::move(colors), width, height, frame.filter, slopes, work));
+    Surface image { width, height, rstd::move(pixels) };
+    if (! target.direct && ! extra.is_empty())
+        image.extra = rstd_try(collect_extra(extra, frame, work));
+    if (frame.patches) rstd_try(apply_patches(image, frame, target, work));
+    if (frame.splines) rstd_try(apply_splines(image, target, work));
+    rstd_try(expand_surface(image, frame, work));
     if (frame.dc_level) {
-        // A lower-resolution frame supplies DC samples in transform space.
-        target.pyramid[usize(frame.dc_level - 1)] = rstd::move(pixels);
+        target.pyramid[usize(frame.dc_level - 1)] = rstd::move(image.colors);
         return Ok(empty {});
     }
-    if (metadata.xyb) rstd_try(undo_opsin(pixels.deref_mut(), metadata));
+    if (frame.save_before) {
+        if (! frame.displayed()) {
+            image.before_color = true;
+            target.rendered    = rstd::move(image);
+            return Ok(empty {});
+        }
+        // The current frame may still read this slot while blending extra channels.
+        target.pending_reference              = rstd_try(copy_surface(image, work));
+        target.pending_reference.before_color = true;
+    }
+    if (metadata.xyb) rstd_try(undo_opsin(image.colors.deref_mut(), metadata));
     if (frame.ycbcr) {
-        for (auto& p : pixels) {
+        for (auto& p : image.colors) {
             const auto rgb = licolor::ycbcr601_full_range_to_rgb(
                 f32(p[usize(1)] + 128.0f / 255.0f), f32(p[usize()]), f32(p[usize(2)]));
             for (usize c {}; c < usize(3); ++c) p[c] = rgb[c].to_primitive();
         }
     }
-    return write_planes(alpha, 0, 0, header, target.output, pixels.as_slice());
+    if (target.direct)
+        return write_planes(extra, 0, 0, header, target.output, image.colors.as_slice());
+    target.rendered = rstd::move(image);
+    return Ok(empty {});
 }
 } // namespace lijxl

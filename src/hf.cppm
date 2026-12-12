@@ -175,6 +175,18 @@ private:
     }
 };
 
+struct BlockPosition {
+    unsigned x, y, cx, cy;
+    bool     has_chroma;
+
+    BlockPosition(unsigned bx, unsigned by, Chroma chroma)
+        : x(bx),
+          y(by),
+          cx(x >> chroma.hshift),
+          cy(y >> chroma.vshift),
+          has_chroma((cx << chroma.hshift) == x && (cy << chroma.vshift) == y) {}
+};
+
 struct HFReader {
     const HFPass&         pass;
     EntropyReader         symbols;
@@ -203,16 +215,16 @@ struct HFReader {
 
     auto block(Bits&                bits,
                const BlockContexts& contexts,
-               unsigned             bx,
-               unsigned             by,
+               BlockPosition        position,
                Strategy             strategy,
                unsigned             dc_context,
                unsigned             quant,
+               unsigned             chroma_quant,
                unsigned             shift,
                mut_ref<int[]>       coefficients) -> JxlResult<empty> {
         if (usize(strategy.kind) >= order_bucket.len() || dc_context >= contexts.dc_count ||
-            shift > 3 || bx >= width || by >= height || strategy.width() > width - bx ||
-            strategy.height() > height - by)
+            shift > 3 || position.x >= width || position.y >= height ||
+            strategy.width() > width - position.x || strategy.height() > height - position.y)
             return Err(Error::InvalidData());
         const auto  size      = strategy.size();
         const auto  order     = order_bucket[usize(strategy.kind)];
@@ -223,7 +235,10 @@ struct HFReader {
 
         const auto covered = size / 64;
         for (unsigned c : { 1u, 0u, 2u }) {
-            const auto ctx       = contexts.lookup(c, order, dc_context, quant);
+            if (c != 1 && ! position.has_chroma) continue;
+            const auto bx  = c == 1 ? position.x : position.cx;
+            const auto by  = c == 1 ? position.y : position.cy;
+            const auto ctx = contexts.lookup(c, order, dc_context, c == 1 ? quant : chroma_quant);
             const auto origin    = (c * height + by) * width + bx;
             const auto predicted = predict(origin, bx, by);
             const auto bucket    = predicted < 8 ? predicted : 4 + predicted / 2;
