@@ -3,6 +3,7 @@ module;
 module lijxl;
 import :common;
 import :entropy;
+import :icc;
 
 using namespace rstd::prelude;
 
@@ -12,19 +13,6 @@ namespace
 {
 auto read_enum(Bits& bits) -> JxlResult<unsigned> {
     return bits.field({ 0, 0 }, { 0, 1 }, { 4, 2 }, { 6, 18 });
-}
-
-auto read_varint(Bits& bits) -> JxlResult<rstd::uint64_t> {
-    const auto selector = rstd_try(bits.read(2));
-    if (selector == 0) return Ok(rstd::uint64_t {});
-    if (selector == 1) return Ok(rstd::uint64_t(1 + rstd_try(bits.read(4))));
-    if (selector == 2) return Ok(rstd::uint64_t(17 + rstd_try(bits.read(8))));
-    rstd::uint64_t value = rstd_try(bits.read(12));
-    for (unsigned shift = 12; shift < 64 && rstd_try(bits.read(1)); shift += 8) {
-        const auto part = rstd_try(bits.read(shift == 60 ? 4 : 8));
-        value |= rstd::uint64_t(part) << shift;
-    }
-    return Ok(value);
 }
 
 auto skip_extensions(Bits& bits) -> JxlResult<empty> {
@@ -85,10 +73,14 @@ auto read_alpha(Bits& bits) -> JxlResult<unsigned> {
 
 auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty> {
     if (rstd_try(bits.read(1))) return Ok(empty {});
-    if (rstd_try(bits.read(1))) return Err(Error::Unsupported()); // Embedded ICC profile.
-    const auto space = rstd_try(read_enum(bits));
+    const auto embedded = rstd_try(bits.read(1));
+    const auto space    = rstd_try(read_enum(bits));
     if (space > 1) return Err(Error::Unsupported());
     header.grayscale = space == 1;
+    if (embedded) {
+        header.transfer_function = TransferFunction::Icc;
+        return Ok(empty {});
+    }
     if (rstd_try(read_enum(bits)) != 1) return Err(Error::Unsupported()); // D65.
     if (space == 0 && rstd_try(read_enum(bits)) != 1) return Err(Error::Unsupported());
     if (rstd_try(bits.read(1))) {
@@ -244,7 +236,12 @@ auto read_frame_fields(Bits& bits, const Metadata& metadata) -> JxlResult<Frame>
     frame.use_dc = (flags & 32) != 0;
     if (frame.use_dc && frame.modular) return Err(Error::InvalidData());
     frame.skip_smoothing = (flags & 128) != 0;
-    if (! metadata.xyb && rstd_try(bits.read(1))) return Err(Error::Unsupported()); // YCbCr.
+    frame.ycbcr          = ! metadata.xyb && rstd_try(bits.read(1));
+    if (frame.ycbcr) {
+        if (frame.modular || header.grayscale) return Err(Error::Unsupported());
+        if (! frame.use_dc && rstd_try(bits.read(6)))
+            return Err(Error::Unsupported()); // Chroma subsampling.
+    }
     if (! frame.use_dc && rstd_try(bits.read(header.alpha ? 4 : 2)))
         return Err(Error::Unsupported()); // Upsampling.
     unsigned dim = 256;
@@ -281,6 +278,7 @@ auto read_frame_fields(Bits& bits, const Metadata& metadata) -> JxlResult<Frame>
 auto Header::transfer_curve() const -> Option<licolor::TransferCurve> {
     using Curve = licolor::TransferCurve;
     switch (transfer_function) {
+    case TransferFunction::Icc: return {};
     case TransferFunction::Srgb: return Some(Curve::srgb());
     case TransferFunction::Linear: return Some(Curve::linear());
     case TransferFunction::Bt709: return Some(Curve::bt709());
@@ -291,7 +289,7 @@ auto Header::transfer_curve() const -> Option<licolor::TransferCurve> {
     return {};
 }
 
-auto read_metadata(Bits& bits) -> JxlResult<Metadata> {
+auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata> {
     if (rstd_try(bits.read(16)) != 0x0aff) return Err(Error::InvalidData());
     const auto size = rstd_try(read_size(bits));
     Metadata   metadata {};
@@ -310,8 +308,20 @@ auto read_metadata(Bits& bits) -> JxlResult<Metadata> {
         }
         if (rstd_try(bits.read(3))) return Err(Error::Unsupported());
     }
+    Option<licolor::icc::Profile> profile;
+    if (metadata.header.transfer_function == TransferFunction::Icc) {
+        auto bytes  = rstd_try(read_icc(bits, work, max_icc_bytes));
+        auto parsed = licolor::icc::Profile::from_bytes(rstd::move(bytes), work.available_bytes());
+        if (parsed.is_err()) return Err(color_error(parsed.unwrap_err()));
+        const auto space = parsed->view().header().color_space;
+        const auto expected =
+            metadata.header.grayscale ? licolor::icc::gray_space : licolor::icc::rgb_space;
+        if (space != expected) return Err(Error::InvalidData());
+        profile = Some(parsed.unwrap());
+        if (metadata.xyb) metadata.header.transfer_function = TransferFunction::Linear;
+    }
     rstd_try(bits.align());
-    return Ok(metadata);
+    return Ok(ParsedMetadata { metadata, rstd::move(profile) });
 }
 
 auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame> {

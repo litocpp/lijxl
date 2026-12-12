@@ -67,6 +67,13 @@ auto render(Buffer<FilterPixel> colors,
         return Ok(empty {});
     }
     if (metadata.xyb) rstd_try(undo_opsin(pixels.deref_mut(), metadata));
+    if (frame.ycbcr) {
+        for (auto& p : pixels) {
+            const auto rgb = licolor::ycbcr601_full_range_to_rgb(
+                f32(p[usize(1)] + 128.0f / 255.0f), f32(p[usize()]), f32(p[usize(2)]));
+            for (usize c {}; c < usize(3); ++c) p[c] = rgb[c].to_primitive();
+        }
+    }
     return write_planes(alpha, 0, 0, header, target.output, pixels.as_slice());
 }
 } // namespace lijxl

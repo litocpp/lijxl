@@ -33,7 +33,8 @@ enum class TransferFunction
     Srgb,
     Linear,
     Gamma,
-    Bt709
+    Bt709,
+    Icc
 };
 
 struct Header {
@@ -55,20 +56,27 @@ struct Header {
     // Decoded channels use the full range of the narrowest 8/16-bit layout fitting both source depths.
     auto pixel_format() const noexcept -> licolor::PixelFormat;
 
-    // Empty for a manually constructed header with an invalid exponent.
+    // ICC may specify distinct curves for each channel. Use color_encoding() in that case.
     auto transfer_curve() const -> Option<licolor::TransferCurve>;
 };
 
 struct Image {
-    Header header;
-    // Color samples retain the source transfer function.
+    Header               header;
     licolor::PixelBuffer pixels;
+    // An embedded profile describes the source. XYB decodes to linear sRGB or linear gray.
+    Option<licolor::icc::Profile> profile {};
+
+    auto original_icc() const& noexcept [[clang::lifetimebound]]
+    -> Option<licolor::icc::ProfileView>;
+    auto original_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
+    auto color_encoding(SharedAllocator allocator = {}) const -> JxlResult<licolor::ColorEncoding>;
 };
 
 struct DecodeLimits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_output_bytes { 256 * 1024 * 1024 };
     usize max_working_bytes { 256 * 1024 * 1024 };
+    usize max_icc_bytes { 16 * 1024 * 1024 };
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
@@ -114,6 +122,11 @@ public:
 
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
+    auto original_icc() const& noexcept [[clang::lifetimebound]]
+    -> Option<licolor::icc::ProfileView>;
+    auto original_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
+    // Describes the decoded pixels, including the linear output of XYB with embedded ICC.
+    auto color_encoding(SharedAllocator allocator = {}) const -> JxlResult<licolor::ColorEncoding>;
     auto decode(SharedAllocator output = {}) && -> JxlResult<Image>;
 };
 

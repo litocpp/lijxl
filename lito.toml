@@ -9,7 +9,7 @@ name = "lijxl"
 module = "lijxl"
 archive = "lijxl"
 sources = [
-  "src/lib.cppm", "src/common.cppm", "src/entropy.cppm", "src/predict.cppm",
+  "src/lib.cppm", "src/common.cppm", "src/entropy.cppm", "src/icc.cppm", "src/predict.cppm",
   "src/planes.cppm", "src/squeeze.cppm", "src/palette.cppm", "src/transforms.cppm",
   "src/filter.cppm", "src/output.cppm", "src/render.cppm", "src/streams.cppm",
   "src/dct.cppm", "src/inverse.cppm", "src/quant.cppm", "src/hf.cppm", "src/lf.cppm", "src/vardct.cpp",
@@ -19,7 +19,7 @@ sources = [
 [[test]]
 name = "lijxl-tests"
 sources = [
-  "tests/main.cpp", "tests/jxl.cpp", "tests/format.cpp",
+  "tests/main.cpp", "tests/jxl.cpp", "tests/format.cpp", "tests/icc.cpp",
   "tests/groups.cpp", "tests/squeeze.cpp", "tests/palette.cpp", "tests/vardct.cpp",
 ]
 
@@ -30,7 +30,7 @@ rtti = false
 
 [dependencies]
 rstd-std = { version = "0.1.18", pub = true }
-licolor = { version = "0.1.3", pub = true }
+licolor = { version = "0.1.4", pub = true }
 licompto = { version = "0.1.2" }
 
 [dev-dependencies]

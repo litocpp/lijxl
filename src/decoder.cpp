@@ -113,6 +113,21 @@ auto extract_codestream(slice<u8> input, Workspace& work, Buffer<u8>& joined)
     if (next_part > 1) return Ok(joined.as_slice());
     return Ok(stream);
 }
+
+auto pixel_encoding(const Header&                        header,
+                    const Option<licolor::icc::Profile>& profile,
+                    SharedAllocator allocator) -> JxlResult<licolor::ColorEncoding> {
+    using Encoding = licolor::ColorEncoding;
+    if (header.transfer_function == TransferFunction::Icc) {
+        if (profile.is_none()) return Err(Error::InvalidData());
+        auto result = Encoding::from_icc(profile->view(), rstd::move(allocator));
+        if (result.is_err()) return Err(color_error(result.unwrap_err()));
+        return Ok(result.unwrap());
+    }
+    auto curve = header.transfer_curve();
+    if (curve.is_none()) return Err(Error::InvalidData());
+    return Ok(header.grayscale ? Encoding::gray(*curve) : Encoding::rgb(*curve));
+}
 } // namespace
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool {
@@ -130,12 +145,12 @@ auto Header::pixel_format() const noexcept -> licolor::PixelFormat {
 }
 
 struct DecoderState {
-    Workspace  work;
-    Buffer<u8> input;
-    Buffer<u8> joined;
-    Bits       bits;
-    Metadata   metadata;
-    usize      max_output_bytes;
+    Workspace      work;
+    Buffer<u8>     input;
+    Buffer<u8>     joined;
+    Bits           bits;
+    ParsedMetadata metadata;
+    usize          max_output_bytes;
 };
 
 Decoder::Decoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
@@ -158,8 +173,8 @@ auto Decoder::prepare(slice<u8>       input,
     auto        work = rstd_try(Workspace::create(limits.max_working_bytes, working.clone()));
     Buffer<u8>  joined;
     Bits        bits(rstd_try(extract_codestream(input, work, joined)));
-    const auto  metadata = rstd_try(read_metadata(bits));
-    const auto& header   = metadata.header;
+    auto        metadata = rstd_try(read_metadata(bits, work, limits.max_icc_bytes));
+    const auto& header   = metadata.image.header;
     const auto  pixels   = limits.max_output_bytes / licolor::pixel_bytes(header.pixel_format());
     if (usize(header.width.to_primitive()) > pixels / usize(header.height.to_primitive()))
         return Err(Error::LimitExceeded());
@@ -168,7 +183,7 @@ auto Decoder::prepare(slice<u8>       input,
                                                      rstd::move(storage),
                                                      rstd::move(joined),
                                                      bits,
-                                                     metadata,
+                                                     rstd::move(metadata),
                                                      limits.max_output_bytes });
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(Decoder(state.unwrap()));
@@ -181,13 +196,32 @@ auto Decoder::open(slice<u8> input, DecodeLimits limits, SharedAllocator working
 
 auto Decoder::info() const& noexcept -> const Header& {
     static constexpr Header empty_header {};
-    return state_.is_some() ? (*state_)->metadata.header : empty_header;
+    return state_.is_some() ? (*state_)->metadata.image.header : empty_header;
+}
+
+auto Decoder::original_icc() const& noexcept -> Option<licolor::icc::ProfileView> {
+    if (state_.is_none() || (*state_)->metadata.profile.is_none()) return {};
+    return Some((*state_)->metadata.profile->view());
+}
+
+auto Decoder::color_encoding(SharedAllocator allocator) const -> JxlResult<licolor::ColorEncoding> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    return pixel_encoding(info(), (*state_)->metadata.profile, rstd::move(allocator));
+}
+
+auto Image::original_icc() const& noexcept -> Option<licolor::icc::ProfileView> {
+    if (profile.is_none()) return {};
+    return Some(profile->view());
+}
+
+auto Image::color_encoding(SharedAllocator allocator) const -> JxlResult<licolor::ColorEncoding> {
+    return pixel_encoding(header, profile, rstd::move(allocator));
 }
 
 auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {
     if (state_.is_none()) return Err(Error::InvalidState());
     auto        state  = state_.take().unwrap();
-    const auto  header = state->metadata.header;
+    const auto  header = state->metadata.image.header;
     FrameTarget target;
     auto        decode_frame = [&](const Frame& frame) -> JxlResult<empty> {
         if (frame.use_dc && target.pyramid[usize(frame.dc_level)].is_empty())
@@ -195,12 +229,12 @@ auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {
         if (frame.modular) return decode_modular(frame, target, state->work);
         return decode_vardct(frame, target, state->work);
     };
-    auto frame = rstd_try(read_frame(state->bits, state->metadata, state->work));
+    auto frame = rstd_try(read_frame(state->bits, state->metadata.image, state->work));
     while (frame.dc_level) {
         if (! target.pyramid[usize(frame.dc_level - 1)].is_empty())
             return Err(Error::Unsupported());
         rstd_try(decode_frame(frame));
-        frame = rstd_try(read_frame(state->bits, state->metadata, state->work));
+        frame = rstd_try(read_frame(state->bits, state->metadata.image, state->work));
     }
     if (state->bits.remaining() != usize()) return Err(Error::InvalidData());
     auto storage = licolor::PixelBuffer::make(header.width,
@@ -218,7 +252,7 @@ auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {
     auto pixels   = storage.unwrap();
     target.output = pixels.view_mut();
     rstd_try(decode_frame(frame));
-    return Ok(Image { header, rstd::move(pixels) });
+    return Ok(Image { header, rstd::move(pixels), rstd::move(state->metadata.profile) });
 }
 
 auto decode(slice<u8> input, DecodeLimits limits, SharedAllocator allocator) -> JxlResult<Image> {

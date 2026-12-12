@@ -42,11 +42,15 @@ public:
         return Ok(Workspace(budget.unwrap(), allocator.unwrap()));
     }
 
+    auto available_bytes() const -> usize {
+        const auto stats = budget_.statistics();
+        return stats.limit - stats.live_bytes;
+    }
+
     template<typename T>
     auto grow(Buffer<T>& values, usize additional) -> JxlResult<empty> {
         if (additional <= values.capacity() - values.len()) return Ok(empty {});
-        const auto stats     = budget_.statistics();
-        const auto available = (stats.limit - stats.live_bytes) / usize(sizeof(T));
+        const auto available = available_bytes() / usize(sizeof(T));
         if (additional > available || values.len() > available - additional)
             return Err(Error::LimitExceeded());
         if (values.try_reserve_exact(additional).is_err()) return Err(Error::Allocation());
@@ -153,6 +157,19 @@ public:
     }
 };
 
+auto read_varint(Bits& bits) -> JxlResult<rstd::uint64_t> {
+    const auto selector = rstd_try(bits.read(2));
+    if (selector == 0) return Ok(rstd::uint64_t {});
+    if (selector == 1) return Ok(rstd::uint64_t(1 + rstd_try(bits.read(4))));
+    if (selector == 2) return Ok(rstd::uint64_t(17 + rstd_try(bits.read(8))));
+    rstd::uint64_t value = rstd_try(bits.read(12));
+    for (unsigned shift = 12; shift < 64 && rstd_try(bits.read(1)); shift += 8) {
+        const auto part = rstd_try(bits.read(shift == 60 ? 4 : 8));
+        value |= rstd::uint64_t(part) << shift;
+    }
+    return Ok(value);
+}
+
 auto read_channel_index(Bits& bits) -> JxlResult<unsigned> {
     return bits.field({ 3, 0 }, { 6, 8 }, { 10, 72 }, { 13, 1096 });
 }
@@ -239,13 +256,27 @@ struct Frame {
     unsigned          dc_level {};
     bool              use_dc {};
     GroupGrid         grid {};
-    bool              modular {}, skip_smoothing {};
+    bool              modular {}, skip_smoothing {}, ycbcr {};
     float             x_multiplier { 1 }, b_multiplier { 1 };
     LoopFilter        filter;
     Buffer<slice<u8>> sections;
 };
 
-auto read_metadata(Bits& bits) -> JxlResult<Metadata>;
+struct ParsedMetadata {
+    Metadata                      image;
+    Option<licolor::icc::Profile> profile;
+};
+
+auto color_error(licolor::icc::Error error) -> Error {
+    switch (error) {
+    case licolor::icc::Error::Allocation: return Error::Allocation();
+    case licolor::icc::Error::LimitExceeded: return Error::LimitExceeded();
+    case licolor::icc::Error::Unsupported: return Error::Unsupported();
+    case licolor::icc::Error::InvalidData: return Error::InvalidData();
+    }
+}
+
+auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata>;
 auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame>;
 auto decode_vardct(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
 auto decode_modular(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;

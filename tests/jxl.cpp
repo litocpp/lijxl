@@ -65,6 +65,8 @@ TEST(Jxl, ReadsMetadataAndConsumesDecoderOnce) {
     auto opened = lijxl::Decoder::open(rgb);
     ASSERT_TRUE(opened.is_ok());
     auto decoder = opened.unwrap();
+    EXPECT_TRUE(decoder.original_icc().is_none());
+    EXPECT_FALSE(decoder.color_encoding().unwrap().is_gray());
     EXPECT_EQ(decoder.info().width, u32(3));
     EXPECT_EQ(decoder.info().height, u32(2));
     EXPECT_TRUE(decoder.info().pixel_format() == Format::Rgb8);
