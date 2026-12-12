@@ -263,7 +263,8 @@ TEST(JxlContainer, PreservesExifPreambleAndOnlyChangesTheSelectedOccurrence) {
     EXPECT_EQ(exif.exif.bytes(), tiff);
     EXPECT_EQ(*exif.exif.orientation(), 6_u16);
     EXPECT_TRUE(source.exif(3_usize).unwrap_err().is_InvalidData());
-    EXPECT_TRUE(source.exif(2_usize, { .max_entries = 0_usize }).unwrap_err().is_LimitExceeded());
+    const limediameta::Limits limits { .max_entries = 0_usize };
+    EXPECT_TRUE(source.exif(2_usize, limits).unwrap_err().is_LimitExceeded());
     auto           updated = exif.exif.with_orientation(3_u16).unwrap();
     auto           payload = lijxl::encode_exif(updated.as_slice(), exif.prefix).unwrap();
     array<Edit, 1> edits { Edit { Action::Replace, 2_usize, "Exif"_bytes, payload.as_slice() } };

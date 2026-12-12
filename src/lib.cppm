@@ -3,7 +3,7 @@ module;
 export module lijxl;
 export import rstd;
 export import licolor;
-export import limeta;
+export import limediameta;
 
 using namespace rstd::prelude;
 
@@ -345,8 +345,8 @@ struct BoxEdit {
 };
 
 struct ExifBox {
-    slice<u8>    prefix;
-    limeta::Exif exif;
+    slice<u8>         prefix;
+    limediameta::Exif exif;
 };
 
 // The TIFF bytes start at II or MM. Pass the original prefix to preserve an Exif preamble.
@@ -412,9 +412,9 @@ public:
     // Serial access only. Compressed contents are expanded once and cached in the working budget.
     auto contents(usize index) const& [[clang::lifetimebound]] -> JxlResult<slice<u8>>;
     auto contents(usize) const&& -> JxlResult<slice<u8>> = delete;
-    auto exif(usize index, limeta::Limits limits = {}) const& [[clang::lifetimebound]]
+    auto exif(usize index, limediameta::Limits limits = {}) const& [[clang::lifetimebound]]
     -> JxlResult<ExifBox>;
-    auto exif(usize, limeta::Limits = {}) const&& -> JxlResult<ExifBox> = delete;
+    auto exif(usize, limediameta::Limits = {}) const&& -> JxlResult<ExifBox> = delete;
     auto gain_map(usize index) const& [[clang::lifetimebound]] -> JxlResult<GainMap>;
     auto gain_map(usize) const&& -> JxlResult<GainMap> = delete;
 

@@ -75,13 +75,13 @@ auto file_version(const BoxInfo& box) -> JxlResult<u32> {
     return Err(Error::InvalidData());
 }
 
-auto meta_error(limeta::Error error) -> Error {
+auto meta_error(limediameta::Error error) -> Error {
     switch (error) {
-    case limeta::Error::InvalidData: return Error::InvalidData();
-    case limeta::Error::UnexpectedEof: return Error::UnexpectedEof();
-    case limeta::Error::Unsupported: return Error::Unsupported();
-    case limeta::Error::LimitExceeded: return Error::LimitExceeded();
-    case limeta::Error::Allocation: return Error::Allocation();
+    case limediameta::Error::InvalidData: return Error::InvalidData();
+    case limediameta::Error::UnexpectedEof: return Error::UnexpectedEof();
+    case limediameta::Error::Unsupported: return Error::Unsupported();
+    case limediameta::Error::LimitExceeded: return Error::LimitExceeded();
+    case limediameta::Error::Allocation: return Error::Allocation();
     }
 }
 } // namespace
@@ -346,7 +346,7 @@ auto Container::contents(usize index) const& -> JxlResult<slice<u8>> {
     return Ok(entry->as_slice());
 }
 
-auto Container::exif(usize index, limeta::Limits limits) const& -> JxlResult<ExifBox> {
+auto Container::exif(usize index, limediameta::Limits limits) const& -> JxlResult<ExifBox> {
     if (state_.is_none()) return Err(Error::InvalidState());
     if (index >= boxes().len() || boxes()[index].decoded_type != "Exif"_bytes)
         return Err(Error::InvalidData());
@@ -355,7 +355,7 @@ auto Container::exif(usize index, limeta::Limits limits) const& -> JxlResult<Exi
     const auto offset = be32(payload).as_cast<usize>();
     if (offset > payload.len() - usize(4)) return Err(Error::InvalidData());
     const auto data = payload.subslice(usize(4) + offset, payload.len() - usize(4) - offset);
-    auto       exif = limeta::Exif::parse(data, limits, (*state_)->work.allocator());
+    auto       exif = limediameta::Exif::parse(data, limits, (*state_)->work.allocator());
     if (exif.is_err()) return Err(meta_error(exif.unwrap_err()));
     return Ok(ExifBox { payload.subslice(usize(4), offset), exif.unwrap() });
 }
