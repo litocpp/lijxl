@@ -14,14 +14,14 @@ sources = [
   "src/channels.cppm", "src/compose.cppm", "src/splines.cppm", "src/noise.cppm", "src/filter.cppm",
   "src/output.cppm", "src/render.cppm", "src/streams.cppm",
   "src/dct.cppm", "src/inverse.cppm", "src/quant.cppm", "src/hf.cppm", "src/lf.cppm", "src/vardct.cpp",
-  "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
+  "src/container.cppm", "src/container.cpp", "src/gain_map.cpp", "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
 ]
 
 [[test]]
 name = "lijxl-tests"
 sources = [
   "tests/main.cpp", "tests/jxl.cpp", "tests/format.cpp", "tests/float.cpp", "tests/highdepth.cpp",
-  "tests/icc.cpp", "tests/hdr.cpp", "tests/output.cpp",
+  "tests/container.cpp", "tests/gain_map.cpp", "tests/icc.cpp", "tests/hdr.cpp", "tests/output.cpp",
   "tests/animation.cpp", "tests/compose.cpp", "tests/chroma.cpp", "tests/channels.cpp",
   "tests/splines.cpp", "tests/noise.cpp", "tests/preview.cpp",
   "tests/groups.cpp", "tests/squeeze.cpp", "tests/palette.cpp", "tests/vardct.cpp",
@@ -35,7 +35,8 @@ rtti = false
 [dependencies]
 rstd-std = { version = "0.1.18", pub = true }
 licolor = { version = "0.1.7", pub = true }
-licompto = { version = "0.1.2" }
+licompto = { version = "0.1.3", features = ["brotli"] }
+limeta = { version = "0.1.0", pub = true }
 
 [dev-dependencies]
 rstd-test = { version = "0.1.18" }

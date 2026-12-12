@@ -10,10 +10,8 @@ namespace lijxl
 using rstd::alloc::SharedAllocator;
 using namespace rstd::literals;
 
-constexpr auto                container_signature  = "\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"_bytes;
-constexpr auto                codestream_signature = "\xff\x0a"_bytes;
-constexpr array<unsigned, 18> code_length_order { 1u, 2u, 3u, 4u,  0u,  5u,  17u, 6u,  16u,
-                                                  7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u };
+constexpr auto container_signature  = "\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"_bytes;
+constexpr auto codestream_signature = "\xff\x0a"_bytes;
 
 template<typename T>
 auto clamped_gradient(T left, T top, T northwest) noexcept -> T {
@@ -50,7 +48,7 @@ public:
     }
 
     template<typename T>
-    auto grow(Buffer<T>& values, usize additional) -> JxlResult<empty> {
+    auto grow(Buffer<T>& values, usize additional) const -> JxlResult<empty> {
         if (additional <= values.capacity() - values.len()) return Ok(empty {});
         const auto available = available_bytes() / usize(sizeof(T));
         if (additional > available || values.len() > available - additional)
@@ -60,14 +58,14 @@ public:
     }
 
     template<typename T>
-    auto reserve(usize count) -> JxlResult<Buffer<T>> {
+    auto reserve(usize count) const -> JxlResult<Buffer<T>> {
         Buffer<T> values(allocator_.clone());
         rstd_try(grow(values, count));
         return Ok(rstd::move(values));
     }
 
     template<typename T>
-    auto make(usize count) -> JxlResult<Buffer<T>> {
+    auto make(usize count) const -> JxlResult<Buffer<T>> {
         auto values = rstd_try(reserve<T>(count));
         values.resize_with(count, [] {
             return T {};
@@ -81,6 +79,23 @@ struct Field {
 };
 
 using Fields = array<Field, 4>;
+constexpr Fields enum_fields { Field { 0, 0 }, Field { 0, 1 }, Field { 4, 2 }, Field { 6, 18 } };
+constexpr Fields chromaticity_fields { Field { 19, 0 },
+                                       Field { 19, 524288 },
+                                       Field { 20, 1048576 },
+                                       Field { 21, 2097152 } };
+
+struct TransferCode {
+    TransferFunction function;
+    unsigned         code;
+};
+
+constexpr array<TransferCode, 6> transfer_codes {
+    TransferCode { TransferFunction::Bt709, 1 }, TransferCode { TransferFunction::Linear, 8 },
+    TransferCode { TransferFunction::Srgb, 13 }, TransferCode { TransferFunction::Pq, 16 },
+    TransferCode { TransferFunction::Dci, 17 },  TransferCode { TransferFunction::Hlg, 18 }
+};
+
 constexpr Fields dimension_fields { Field { 9, 1 },
                                     Field { 13, 1 },
                                     Field { 18, 1 },
@@ -388,6 +403,9 @@ auto color_error(licolor::icc::Error error) -> Error {
 
 auto structured_encoding(const Header& header, licolor::TransferCurve curve)
     -> JxlResult<licolor::ColorEncoding>;
+auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty>;
+auto encode_color_encoding(const GainMapColor& color, usize limit, SharedAllocator allocator)
+    -> JxlResult<EncodedImage>;
 auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata>;
 auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
     -> JxlResult<Frame>;

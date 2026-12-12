@@ -293,4 +293,11 @@ auto read_icc(Bits& bits, Workspace& work, usize max_bytes) -> JxlResult<Buffer<
     rstd_try(reader.finish());
     return Ok(rstd::move(result));
 }
+auto read_icc_profile(Bits& bits, Workspace& work, usize max_bytes)
+    -> JxlResult<licolor::icc::Profile> {
+    auto bytes   = rstd_try(read_icc(bits, work, max_bytes));
+    auto profile = licolor::icc::Profile::from_bytes(rstd::move(bytes), work.available_bytes());
+    if (profile.is_err()) return Err(color_error(profile.unwrap_err()));
+    return Ok(profile.unwrap());
+}
 } // namespace lijxl

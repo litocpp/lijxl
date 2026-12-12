@@ -51,96 +51,6 @@ struct HybridUint {
 
 using PrefixTable = licompto::CanonicalHuffmanView<15>;
 
-auto prefix_symbol(Bits& bits, const PrefixTable& table) -> JxlResult<unsigned> {
-    if (table.symbol_count() == 1)
-        return Ok(table.lookup(table.max_length(), 0).unwrap().to_primitive());
-    unsigned code = 0;
-    for (unsigned length = 1; length <= table.max_length(); ++length) {
-        code = (code << 1) | rstd_try(bits.read(1));
-        if (auto symbol = table.lookup(length, code)) return Ok(symbol->to_primitive());
-    }
-    return Err(Error::InvalidData());
-}
-
-auto read_simple_lengths(Bits& bits, mut_ref<unsigned[]> lengths) -> JxlResult<empty> {
-    const auto count = 1 + rstd_try(bits.read(2));
-    const auto width = entropy_bit_width(static_cast<unsigned>(lengths.len().to_primitive()) - 1);
-    array<usize, 4> indices {};
-    for (unsigned i = 0; i < count; ++i) {
-        const auto index = usize(rstd_try(bits.read(width)));
-        if (index >= lengths.len() || lengths[index]) return Err(Error::InvalidData());
-        indices[usize(i)] = index;
-        lengths[index]    = count < 3 ? 1 : 2;
-    }
-    if (count == 3) lengths[indices[usize(0)]] = 1;
-    if (count == 4 && rstd_try(bits.read(1))) {
-        lengths[indices[usize(0)]] = 1;
-        lengths[indices[usize(2)]] = 3;
-        lengths[indices[usize(3)]] = 3;
-    }
-    return Ok(empty {});
-}
-
-auto read_code_length(Bits& bits) -> JxlResult<unsigned> {
-    switch (rstd_try(bits.read(2))) {
-    case 0: return Ok(0u);
-    case 1: return Ok(4u);
-    case 2: return Ok(3u);
-    default:
-        if (! rstd_try(bits.read(1))) return Ok(2u);
-        return Ok(rstd_try(bits.read(1)) ? 5u : 1u);
-    }
-}
-
-auto read_prefix_lengths(Bits& bits, mut_ref<unsigned[]> lengths) -> JxlResult<empty> {
-    if (lengths.len() == usize(1)) {
-        lengths[usize()] = 1;
-        return Ok(empty {});
-    }
-    const auto skip = rstd_try(bits.read(2));
-    if (skip == 1) return read_simple_lengths(bits, lengths);
-
-    array<unsigned, 18> meta_lengths {};
-    int                 space = 32;
-    for (usize i(skip); i < code_length_order.len() && space > 0; ++i) {
-        const auto size = rstd_try(read_code_length(bits));
-        if (size) space -= 32 >> size;
-        meta_lengths[usize(code_length_order[i])] = size;
-    }
-    array<u16, 18> storage {};
-    auto parsed = PrefixTable::from_lengths(meta_lengths.as_slice(), storage.as_mut_slice(), 5);
-    if (parsed.is_err() || (! parsed->complete() && parsed->symbol_count() != 1))
-        return Err(Error::InvalidData());
-
-    space                 = 1 << 15;
-    unsigned last_nonzero = 8;
-    unsigned repeated = 0, repeat = 0;
-    usize    next {};
-    while (space > 0 && next < lengths.len()) {
-        const auto token  = rstd_try(prefix_symbol(bits, *parsed));
-        unsigned   length = token, count = 1;
-        if (token < 16) {
-            repeat = 0;
-            if (length) last_nonzero = length;
-        } else {
-            const auto extra = token - 14;
-            length           = token == 16 ? last_nonzero : 0;
-            if (length != repeated) repeat = 0;
-            repeated            = length;
-            const auto previous = repeat;
-            // Consecutive repeat tokens extend the same run.
-            if (repeat) repeat = (repeat - 2) << extra;
-            repeat += 3 + rstd_try(bits.read(extra));
-            count = repeat - previous;
-        }
-        if (usize(count) > lengths.len() - next) return Err(Error::InvalidData());
-        if (length) space -= static_cast<int>(count << (15 - length));
-        for (unsigned i = 0; i < count; ++i) lengths[next++] = length;
-    }
-    if (space != 0) return Err(Error::InvalidData());
-    return Ok(empty {});
-}
-
 constexpr unsigned ans_total = 4096;
 constexpr unsigned ans_end   = 0x13u << 16;
 
@@ -283,7 +193,7 @@ struct EntropyHistogram {
 
     auto read_prefix(Bits& bits, unsigned alphabet, Workspace& work) -> JxlResult<empty> {
         auto lengths = rstd_try(work.make<unsigned>(usize(alphabet)));
-        rstd_try(read_prefix_lengths(bits, lengths.deref_mut()));
+        rstd_try(licompto::read_brotli_prefix_lengths(bits, lengths.deref_mut()));
         usize count {};
         for (auto length : lengths)
             if (length) ++count;
@@ -296,7 +206,7 @@ struct EntropyHistogram {
     }
 
     auto read_token(Bits& bits, unsigned& state) const -> JxlResult<unsigned> {
-        if (buckets.is_empty()) return prefix_symbol(bits, prefix);
+        if (buckets.is_empty()) return licompto::read_prefix_symbol(bits, prefix);
         const auto  size     = static_cast<unsigned>(buckets.len().to_primitive());
         const auto  capacity = ans_total / size;
         const auto  residue  = state & (ans_total - 1);

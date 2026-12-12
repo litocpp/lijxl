@@ -2,6 +2,7 @@ module;
 #include <rstd/macro.hpp>
 module lijxl;
 import :common;
+import :container;
 import licompto;
 
 using namespace rstd::prelude;
@@ -57,7 +58,80 @@ void write_depth(auto& bits, bool wide) {
     if (wide) bits.write(6, 15);
 }
 
-void write_header(auto& bits, const Header& header, slice<unsigned> sizes) {
+auto write_color_field(auto& bits, const Fields& fields, unsigned value) -> JxlResult<empty> {
+    for (usize i {}; i < fields.len(); ++i) {
+        const auto field = fields[i];
+        if (value < field.offset || value - field.offset >= (1u << field.bits)) continue;
+        bits.write(2, static_cast<unsigned>(i.to_primitive()));
+        bits.write(field.bits, value - field.offset);
+        return Ok(empty {});
+    }
+    return Err(Error::InvalidData());
+}
+
+auto write_color(auto& bits, const ColorDescription& color, bool grayscale) -> JxlResult<empty> {
+    using Primaries   = licolor::RgbPrimaries;
+    using Point       = licolor::Chromaticity;
+    const auto intent = static_cast<unsigned>(color.rendering_intent);
+    const bool gamma  = color.transfer_function == TransferFunction::Gamma;
+    if (intent > 3 || (! gamma && color.gamma != u32())) return Err(Error::InvalidData());
+    const bool defaults = ! grayscale && color.white_point == Point::d65() &&
+                          color.primaries == ColorDescription::srgb_primaries &&
+                          color.transfer_function == TransferFunction::Srgb && intent == 1;
+    bits.write(1, defaults);
+    if (defaults) return Ok(empty {});
+    const bool embedded = color.transfer_function == TransferFunction::Icc;
+    bits.write(1, embedded);
+    bits.write(2, grayscale);
+    if (embedded) return Ok(empty {});
+    const auto point = [&](Point xy) -> JxlResult<empty> {
+        for (const auto v : { xy.x, xy.y }) {
+            const auto rounded = (v * f64(1000000)).round();
+            if (! rounded.is_finite() || rounded < f64(-2097152) || rounded > f64(2097151))
+                return Err(Error::InvalidData());
+            const auto n = rounded.as_cast<i32>().to_primitive();
+            rstd_try(
+                write_color_field(bits, chromaticity_fields, unsigned(n < 0 ? -2 * n - 1 : 2 * n)));
+        }
+        return Ok(empty {});
+    };
+    const auto white = color.white_point == Point::d65()            ? 1u
+                       : color.white_point == Point::equal_energy() ? 10u
+                       : color.white_point == Point::dci()          ? 11u
+                                                                    : 2u;
+    rstd_try(write_color_field(bits, enum_fields, white));
+    if (white == 2) rstd_try(point(color.white_point));
+    if (! grayscale) {
+        const auto& p    = color.primaries;
+        const auto  type = p == ColorDescription::srgb_primaries ? 1u
+                           : p == Primaries::rec2020()           ? 9u
+                           : p == Primaries::p3()                ? 11u
+                                                                 : 2u;
+        rstd_try(write_color_field(bits, enum_fields, type));
+        if (type == 2) {
+            rstd_try(point(p.red));
+            rstd_try(point(p.green));
+            rstd_try(point(p.blue));
+        }
+    }
+    bits.write(1, gamma);
+    if (gamma) {
+        Header header;
+        header.transfer_function = TransferFunction::Gamma;
+        header.gamma             = color.gamma;
+        if (header.transfer_curve().is_none()) return Err(Error::InvalidData());
+        bits.write(24, color.gamma.to_primitive());
+    } else {
+        unsigned code {};
+        for (const auto& entry : transfer_codes)
+            if (entry.function == color.transfer_function) code = entry.code;
+        if (! code) return Err(Error::InvalidData());
+        rstd_try(write_color_field(bits, enum_fields, code));
+    }
+    return write_color_field(bits, enum_fields, intent);
+}
+
+auto write_header(auto& bits, const Header& header, slice<unsigned> sizes) -> JxlResult<empty> {
     const bool wide = header.bits_per_sample == u8(16);
     bits.write(16, 0x0aff);
     bits.write(1, 0);
@@ -78,16 +152,7 @@ void write_header(auto& bits, const Header& header, slice<unsigned> sizes) {
         }
     }
     bits.write(1, 0); // Original color space.
-    bits.write(1, ! header.grayscale);
-    if (header.grayscale) {
-        bits.write(1, 0);
-        bits.write(2, 1); // Gray.
-        bits.write(2, 1); // D65.
-        bits.write(1, 0);
-        bits.write(2, 2);
-        bits.write(4, 11); // sRGB transfer.
-        bits.write(2, 1);
-    }
+    rstd_try(write_color(bits, header.original_color, header.grayscale));
     bits.write(2, 0);
     bits.write(1, 1);
     bits.align();
@@ -110,6 +175,7 @@ void write_header(auto& bits, const Header& header, slice<unsigned> sizes) {
         bits.write(section_fields[selector].bits, size - section_fields[selector].offset);
     }
     bits.align();
+    return Ok(empty {});
 }
 
 void write_alphabet(auto& bits, unsigned size) {
@@ -163,7 +229,7 @@ void write_global(auto& bits) {
 
     // Code lengths 1, 4, 5 and 6 each use two bits in the length alphabet.
     bits.write(2, 0);
-    for (auto length : code_length_order.as_slice().subslice(usize(), usize(8))) {
+    for (auto length : licompto::brotli_code_length_order.as_slice().subslice(usize(), usize(8))) {
         if (length == 1 || length == 4 || length == 5 || length == 6)
             bits.write(3, 3);
         else
@@ -228,6 +294,20 @@ struct Raster {
 };
 } // namespace
 
+auto encode_color_encoding(const GainMapColor& color, usize limit, SharedAllocator allocator)
+    -> JxlResult<EncodedImage> {
+    BitCount count;
+    rstd_try(write_color(count, color.description(), color.grayscale()));
+    count.align();
+    const auto bytes = usize(count.bits / 8);
+    if (bytes > limit || bytes > usize(255)) return Err(Error::LimitExceeded());
+    BitWriter writer { EncodedImage(rstd::move(allocator)) };
+    if (writer.bytes.try_reserve_exact(bytes).is_err()) return Err(Error::Allocation());
+    rstd_try(write_color(writer, color.description(), color.grayscale()));
+    writer.align();
+    return Ok(rstd::move(writer.bytes));
+}
+
 auto encode(licolor::PixelView input, EncodeOptions options, SharedAllocator allocator)
     -> JxlResult<EncodedImage> {
     if (input.format == licolor::PixelFormat::Cmyk8 || input.format == licolor::PixelFormat::Cmyk16)
@@ -253,7 +333,7 @@ auto encode(licolor::PixelView input, EncodeOptions options, SharedAllocator all
 
     Buffer<unsigned> sizes(allocator.clone());
     if (sizes.try_reserve_exact(usize(count)).is_err()) return Err(Error::Allocation());
-    const auto     prefix_bytes = level10 ? 41u : 32u;
+    const auto     prefix_bytes = prefix_size(level10).to_primitive();
     rstd::uint64_t total        = container ? prefix_bytes + 8 : 0;
     for (unsigned i = 0; i < count; ++i) {
         BitCount section;
@@ -263,7 +343,7 @@ auto encode(licolor::PixelView input, EncodeOptions options, SharedAllocator all
         if (total > options.max_output_bytes.to_primitive()) return Err(Error::LimitExceeded());
     }
     BitCount prefix;
-    write_header(prefix, header, sizes.as_slice());
+    rstd_try(write_header(prefix, header, sizes.as_slice()));
     total += prefix.bits / 8;
     if (total > options.max_output_bytes.to_primitive() ||
         (container && total - prefix_bytes > 0xffffffffu))
@@ -272,14 +352,10 @@ auto encode(licolor::PixelView input, EncodeOptions options, SharedAllocator all
     BitWriter writer { EncodedImage(rstd::move(allocator)) };
     if (writer.bytes.try_reserve_exact(usize(total)).is_err()) return Err(Error::Allocation());
     if (container) {
-        writer.bytes.extend_from_slice(container_signature);
-        writer.bytes.extend_from_slice("\x00\x00\x00\x14"
-                                       "ftypjxl \x00\x00\x00\x00jxl "_bytes);
-        if (level10) writer.bytes.extend_from_slice("\x00\x00\x00\x09jxll\x0a"_bytes);
-        writer.bytes.extend_from_slice(u32(total - prefix_bytes).to_be_bytes().as_slice());
-        writer.bytes.extend_from_slice("jxlc"_bytes);
+        write_container_prefix(writer.bytes, level10);
+        write_box_header(writer.bytes, "jxlc"_bytes, usize(total - prefix_bytes - 8));
     }
-    write_header(writer, header, sizes.as_slice());
+    rstd_try(write_header(writer, header, sizes.as_slice()));
     for (unsigned i = 0; i < count; ++i) raster.write_section(writer, i);
     return Ok(rstd::move(writer.bytes));
 }

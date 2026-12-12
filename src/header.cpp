@@ -13,7 +13,7 @@ namespace lijxl
 namespace
 {
 auto read_enum(Bits& bits) -> JxlResult<unsigned> {
-    return bits.field({ 0, 0 }, { 0, 1 }, { 4, 2 }, { 6, 18 });
+    return bits.field(enum_fields);
 }
 
 auto skip_extensions(Bits& bits) -> JxlResult<empty> {
@@ -112,13 +112,14 @@ auto read_extra(Bits& bits, Workspace& work) -> JxlResult<ExtraChannelInfo> {
 
 auto read_chromaticity(Bits& bits) -> JxlResult<licolor::Chromaticity> {
     auto coordinate = [&]() -> JxlResult<f64> {
-        const auto v =
-            rstd_try(bits.field({ 19, 0 }, { 19, 524288 }, { 20, 1048576 }, { 21, 2097152 }));
+        const auto v = rstd_try(bits.field(chromaticity_fields));
         return Ok(f64(unpack_residual(v)) / f64(1000000));
     };
     const auto x = rstd_try(coordinate());
     return Ok(licolor::Chromaticity { x, rstd_try(coordinate()) });
 }
+
+} // namespace
 
 auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty> {
     if (rstd_try(bits.read(1))) return Ok(empty {});
@@ -156,15 +157,12 @@ auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty> {
         color.transfer_function = TransferFunction::Gamma;
         color.gamma             = u32(gamma);
     } else {
-        switch (rstd_try(read_enum(bits))) {
-        case 1: color.transfer_function = TransferFunction::Bt709; break;
-        case 8: color.transfer_function = TransferFunction::Linear; break;
-        case 13: break;
-        case 16: color.transfer_function = TransferFunction::Pq; break;
-        case 17: color.transfer_function = TransferFunction::Dci; break;
-        case 18: color.transfer_function = TransferFunction::Hlg; break;
-        default: return Err(Error::InvalidData());
-        }
+        const auto               code = rstd_try(read_enum(bits));
+        Option<TransferFunction> function;
+        for (const auto& entry : transfer_codes)
+            if (entry.code == code) function = Some(TransferFunction(entry.function));
+        if (function.is_none()) return Err(Error::InvalidData());
+        color.transfer_function = *function;
     }
     const auto intent = rstd_try(read_enum(bits));
     if (intent > 3) return Err(Error::InvalidData());
@@ -172,6 +170,8 @@ auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty> {
     return Ok(empty {});
 }
 
+namespace
+{
 auto read_tone_mapping(Bits& bits, ToneMapping& tone) -> JxlResult<empty> {
     if (rstd_try(bits.read(1))) return Ok(empty {});
     tone.intensity_target        = f32(rstd_try(bits.read_f16()));
@@ -563,10 +563,8 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
     auto& header = metadata.header;
     auto& color  = header.original_color;
     if (color.transfer_function == TransferFunction::Icc) {
-        auto bytes   = rstd_try(read_icc(bits, work, max_icc_bytes));
-        auto profile = licolor::icc::Profile::from_bytes(rstd::move(bytes), work.available_bytes());
-        if (profile.is_err()) return Err(color_error(profile.unwrap_err()));
-        const auto space = profile->view().header().color_space;
+        auto       profile = rstd_try(read_icc_profile(bits, work, max_icc_bytes));
+        const auto space   = profile.view().header().color_space;
         if (space == licolor::icc::cmyk_space) {
             if (header.grayscale || metadata.xyb) return Err(Error::InvalidData());
             for (usize i {}; i < metadata.extra.len(); ++i) {
@@ -584,8 +582,8 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
                 return Err(Error::InvalidData());
         }
         color.rendering_intent = static_cast<licolor::RenderingIntent>(
-            profile->view().header().rendering_intent.to_primitive());
-        parsed.profile = Some(profile.unwrap());
+            profile.view().header().rendering_intent.to_primitive());
+        parsed.profile = Some(rstd::move(profile));
     }
     header.transfer_function = color.transfer_function;
     header.gamma             = color.gamma;

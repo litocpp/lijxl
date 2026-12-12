@@ -3,12 +3,14 @@ module;
 export module lijxl;
 export import rstd;
 export import licolor;
+export import limeta;
 
 using namespace rstd::prelude;
 
 namespace lijxl
 {
 struct DecoderState;
+struct ContainerState;
 using rstd::alloc::SharedAllocator;
 } // namespace lijxl
 
@@ -206,18 +208,152 @@ struct DecodeLimits {
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_icc_bytes { 16 * 1024 * 1024 };
     usize max_frames { 65536 }; // Includes the preview, hidden reference and DC frames.
+    usize max_boxes { 65536 };
+    usize max_decompressed_box_bytes { 16 * 1024 * 1024 };
+    usize max_total_decompressed_bytes { 64 * 1024 * 1024 };
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
+
+using EncodedImage = ::alloc::vec::Vec<u8, SharedAllocator>;
+
+class GainMapColor {
+    friend struct GainMap;
+    ColorDescription description_;
+    bool             grayscale_;
+    slice<u8>        encoded_ {};
+
+public:
+    explicit GainMapColor(ColorDescription description = {}, bool grayscale = false) noexcept
+        : description_(description), grayscale_(grayscale) {}
+    auto description() const noexcept -> ColorDescription { return description_; }
+    auto grayscale() const noexcept -> bool { return grayscale_; }
+    auto encoded_bytes() const noexcept -> slice<u8> { return encoded_; }
+};
+
+// Borrows the uncompressed jhgm payload. Keep its storage alive and unchanged.
+// Pass codestream to Decoder::open to read the gain image independently.
+struct GainMap {
+    u8                   version {};
+    slice<u8>            metadata {};
+    Option<GainMapColor> color {};
+    slice<u8>            compressed_icc {};
+    slice<u8>            codestream {};
+
+    static auto parse(slice<u8> payload [[clang::lifetimebound]]) -> JxlResult<GainMap>;
+    auto        alternate_icc(DecodeLimits limits = {}, SharedAllocator allocator = {}) const
+        -> JxlResult<Option<licolor::icc::Profile>>;
+    auto serialize(usize           max_output_bytes = usize(256 * 1024 * 1024),
+                   SharedAllocator allocator        = {}) const -> JxlResult<EncodedImage>;
+};
+
+struct BoxInfo {
+    slice<u8>   type, decoded_type, payload;
+    usize       offset {}, header_size {};
+    bool        extends_to_end {};
+    Option<u32> part_index {};
+    bool        last_part {};
+
+    auto size() const noexcept -> usize { return header_size + payload.len(); }
+    auto compressed() const noexcept -> bool { return type != decoded_type; }
+};
+
+struct BoxEdit {
+    enum class Action
+    {
+        InsertBefore,
+        Replace,
+        Remove
+    };
+
+    // Indices refer to the original physical box order. Use boxes().len() to append.
+    Action    action;
+    usize     index;
+    slice<u8> type {}, payload {};
+};
+
+struct ExifBox {
+    slice<u8>    prefix;
+    limeta::Exif exif;
+};
+
+// The TIFF bytes start at II or MM. Pass the original prefix to preserve an Exif preamble.
+auto encode_exif(slice<u8>       tiff,
+                 slice<u8>       prefix           = {},
+                 usize           max_output_bytes = usize(256 * 1024 * 1024),
+                 SharedAllocator allocator        = {}) -> JxlResult<EncodedImage>;
+
+class Container {
+    friend class Decoder;
+    using Storage = Box<ContainerState, SharedAllocator>;
+    Option<Storage> state_;
+    Container() noexcept;
+    explicit Container(Storage state) noexcept;
+    static auto
+    prepare(slice<u8> input, EncodedImage storage, DecodeLimits limits, SharedAllocator working)
+        -> JxlResult<Container>;
+
+public:
+    Container(const Container&)                    = delete;
+    auto operator=(const Container&) -> Container& = delete;
+    Container(Container&&) noexcept;
+    auto operator=(Container&&) noexcept -> Container&;
+    ~Container();
+
+    // Borrow input until the container and any decoder consuming it are destroyed.
+    static auto open(slice<u8>       input [[clang::lifetimebound]],
+                     DecodeLimits    limits  = {},
+                     SharedAllocator working = {}) -> JxlResult<Container>;
+    static auto from_bytes(EncodedImage    bytes,
+                           DecodeLimits    limits  = {},
+                           SharedAllocator working = {}) -> JxlResult<Container>;
+
+    // Reads through EOF. The retained input is charged against max_input_bytes.
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open_reader(Reader reader, DecodeLimits limits = {}, SharedAllocator working = {})
+        -> JxlResult<Container> {
+        ::alloc::vec::Vec<u8, SharedAllocator> storage(working.clone());
+        auto read = rstd::io::read_to_end_limited(reader, storage, limits.max_input_bytes);
+        if (read.is_err()) {
+            auto cause = read.unwrap_err();
+            using rstd::io::ErrorKind;
+            if (cause.kind() == ErrorKind { ErrorKind::FileTooLarge })
+                return Err(Error::LimitExceeded());
+            if (cause.kind() == ErrorKind { ErrorKind::OutOfMemory })
+                return Err(Error::Allocation());
+            return Err(Error::Io(rstd::move(cause)));
+        }
+        return from_bytes(rstd::move(storage), limits, rstd::move(working));
+    }
+
+    // Physical order, including signature and file type. Naked codestreams have no boxes.
+    auto boxes() const& noexcept [[clang::lifetimebound]] -> slice<BoxInfo>;
+    auto boxes() const&& -> slice<BoxInfo> = delete;
+    auto codestream() const& noexcept [[clang::lifetimebound]] -> slice<u8>;
+    auto codestream() const&& -> slice<u8> = delete;
+    auto version() const noexcept -> u32;
+    auto level() const noexcept -> u8;
+
+    // Serial access only. Compressed contents are expanded once and cached in the working budget.
+    auto contents(usize index) const& [[clang::lifetimebound]] -> JxlResult<slice<u8>>;
+    auto contents(usize) const&& -> JxlResult<slice<u8>> = delete;
+    auto exif(usize index, limeta::Limits limits = {}) const& [[clang::lifetimebound]]
+    -> JxlResult<ExifBox>;
+    auto exif(usize, limeta::Limits = {}) const&& -> JxlResult<ExifBox> = delete;
+    auto gain_map(usize index) const& [[clang::lifetimebound]] -> JxlResult<GainMap>;
+    auto gain_map(usize) const&& -> JxlResult<GainMap> = delete;
+
+    // Apply edits in ascending index order. Insertions at the same index precede replacement or removal.
+    auto rewrite(slice<BoxEdit>  edits,
+                 usize           max_output_bytes = usize(256 * 1024 * 1024),
+                 SharedAllocator output           = {}) const -> JxlResult<EncodedImage>;
+};
 
 class Decoder {
     using Storage = Box<DecoderState, SharedAllocator>;
     Option<Storage> state_;
     explicit Decoder(Storage state) noexcept;
-    static auto prepare(slice<u8>                              input,
-                        ::alloc::vec::Vec<u8, SharedAllocator> storage,
-                        DecodeLimits                           limits,
-                        SharedAllocator                        working) -> JxlResult<Decoder>;
 
 public:
     Decoder(const Decoder&)                    = delete;
@@ -230,25 +366,19 @@ public:
     static auto open(slice<u8> input, DecodeLimits limits = {}, SharedAllocator working = {})
         -> JxlResult<Decoder>;
 
-    // Reads through EOF. The retained input is charged against max_input_bytes.
+    static auto open(Container file) -> JxlResult<Decoder>;
+
     template<typename Reader>
         requires rstd::Impled<Reader, rstd::io::Read>
     static auto open_reader(Reader reader, DecodeLimits limits = {}, SharedAllocator working = {})
         -> JxlResult<Decoder> {
-        ::alloc::vec::Vec<u8, SharedAllocator> storage(working.clone());
-        auto read = rstd::io::read_to_end_limited(reader, storage, limits.max_input_bytes);
-        if (read.is_err()) {
-            auto cause = read.unwrap_err();
-            using rstd::io::ErrorKind;
-            if (cause.kind() == ErrorKind { ErrorKind::FileTooLarge })
-                return Err(Error::LimitExceeded());
-            if (cause.kind() == ErrorKind { ErrorKind::OutOfMemory })
-                return Err(Error::Allocation());
-            return Err(Error::Io(rstd::move(cause)));
-        }
-        return prepare({}, rstd::move(storage), limits, rstd::move(working));
+        auto file = Container::open_reader(rstd::move(reader), limits, rstd::move(working));
+        if (file.is_err()) return Err(file.unwrap_err());
+        return open(file.unwrap());
     }
 
+    auto container() const& noexcept [[clang::lifetimebound]] -> const Container&;
+    auto container() const&& -> const Container& = delete;
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
     auto original_icc() const& noexcept [[clang::lifetimebound]]
@@ -290,8 +420,6 @@ struct EncodeOptions {
     bool  container = false;
     usize max_output_bytes { 256 * 1024 * 1024 };
 };
-
-using EncodedImage = ::alloc::vec::Vec<u8, SharedAllocator>;
 
 // Encodes one lossless Modular image from 8- or 16-bit samples with the sRGB transfer function.
 auto encode(licolor::PixelView input, EncodeOptions options = {}, SharedAllocator allocator = {})
