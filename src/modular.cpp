@@ -2,6 +2,8 @@ module;
 #include <rstd/macro.hpp>
 module lijxl;
 import :common;
+import :progress;
+import :planes;
 import :predict;
 import :streams;
 import :quant;
@@ -64,34 +66,64 @@ auto collect_colors(slice<Plane>    planes,
 
 } // namespace
 
-auto decode_modular(const Frame& frame, FrameTarget& target, Workspace& work) -> JxlResult<empty> {
+auto decode_modular(const Frame& frame,
+                    FrameTarget& target,
+                    Workspace&   work,
+                    Progress&    progress,
+                    unsigned     passes) -> JxlResult<empty> {
     const auto& metadata = frame.metadata;
     const auto& header   = metadata.header;
     const auto& grid     = frame.grid;
     Bits        bits(frame.sections[usize()]);
-    rstd_try(read_features(bits, frame, target, work));
-    const auto weights = rstd_try(Quantization::read_dc(bits));
-    auto       image   = rstd_try(ModularImage::read(bits, frame, work));
-    auto&      full    = image.full;
+    if (! progress.started) {
+        rstd_try(read_features(bits, frame, target, work));
+        progress.weights = rstd_try(Quantization::read_dc(bits));
+        progress.image   = rstd_try(ModularImage::read(bits, frame, work));
+    }
+    auto& image = progress.image;
+    auto& full  = image.full;
     if (frame.sections.len() == usize(1)) {
         if (image.first != full.channels.len()) return Err(Error::InvalidData());
         rstd_try(finish_section(bits));
     } else {
         // A global section without samples can still include an unused local tree.
-        if (image.has_samples) rstd_try(finish_section(bits, true));
-        const bool direct = target.direct && ! frame.dc_level && ! metadata.xyb && ! frame.ycbcr &&
+        if (! progress.started && image.has_samples) rstd_try(finish_section(bits, true));
+        const bool direct = target.direct && target.capture.is_none() && ! progress.started &&
+                            ! frame.dc_level && ! metadata.xyb && ! frame.ycbcr &&
                             ! frame.filter.enabled() && image.global.independent_tiles() &&
                             image.first == usize(full.meta);
         Tiles      tiles { frame, image, work };
-        if (direct) tiles.output = Some(target.output);
-        rstd_try(tiles.prepare());
+        if (direct) {
+            tiles.output = Some(target.output);
+            tiles.window = target.window;
+        }
+        rstd_try(tiles.prepare(! progress.started));
         if (! frame.sections[usize(1 + grid.dc_groups)].is_empty())
             return Err(Error::InvalidData());
-        for (unsigned pass = 0; pass <= grid.passes.count; ++pass) {
+        for (unsigned pass = progress.started ? progress.completed + 1 : 0; pass <= passes;
+             ++pass) {
             const bool dc    = pass == 0;
             const auto count = dc ? grid.dc_groups : grid.groups_x * grid.groups_y;
             const auto start = dc ? 1u : grid.first_group() + (pass - 1) * count;
             for (unsigned i = 0; i < count; ++i) {
+                if (direct && ! dc) {
+                    const auto left = i % grid.groups_x * grid.group_dim;
+                    const auto top  = i / grid.groups_x * grid.group_dim;
+                    const auto w =
+                        rstd::min(grid.group_dim, header.coded_width().to_primitive() - left);
+                    const auto h =
+                        rstd::min(grid.group_dim, header.coded_height().to_primitive() - top);
+                    if (tile_bounds(left,
+                                    top,
+                                    w,
+                                    h,
+                                    header,
+                                    target.window,
+                                    target.output.width,
+                                    target.output.height)
+                            .empty())
+                        continue;
+                }
                 Bits section(frame.sections[usize(start + i)]);
                 rstd_try(tiles.read(section, dc, dc ? 0 : pass - 1, i));
                 rstd_try(finish_section(section));
@@ -99,13 +131,13 @@ auto decode_modular(const Frame& frame, FrameTarget& target, Workspace& work) ->
         }
         if (direct) return Ok(empty {});
     }
-    rstd_try(image.restore(header.bits_per_sample.to_primitive(), work));
-    const auto planes = full.channels.as_slice();
+    auto       restored = rstd_try(progress.restore(frame, passes, work));
+    const auto planes   = restored.channels.as_slice();
     if (target.direct && ! frame.dc_level && ! metadata.xyb && ! frame.ycbcr &&
         ! frame.filter.enabled())
-        return write_planes(planes, 0, 0, header, target.output);
-    auto       colors = rstd_try(collect_colors(planes, frame, weights, work));
-    const auto extra  = planes.subslice(planes.len() - metadata.extra.len(), metadata.extra.len());
-    return render(rstd::move(colors), extra, frame, {}, target, work);
+        return deliver_planes(rstd::move(restored.channels), {}, header, target);
+    auto colors = rstd_try(collect_colors(planes, frame, progress.weights, work));
+    restored.erase(0, frame.color_planes());
+    return render(rstd::move(colors), rstd::move(restored.channels), frame, {}, target, work);
 }
 } // namespace lijxl

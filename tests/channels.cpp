@@ -85,6 +85,19 @@ TEST(JxlChannels, InterleavesFirstAlphaAndPreservesOtherIndices) {
     EXPECT_EQ(frame.extra_planes[1_usize].pixels.bytes(), "\x73\x82\x91"_bytes);
 }
 
+TEST(JxlChannels, OmitsSeparatePlanesWithoutLosingAlphaOrDescriptions) {
+    auto decoder =
+        lijxl::Decoder::open(
+            alpha_second, { .max_output_bytes = 12_usize }, {}, { .extra_planes = false })
+            .unwrap();
+    EXPECT_EQ(decoder.extra_channels().len(), 3_usize);
+    auto frame = decoder.next_frame().unwrap().unwrap();
+    EXPECT_TRUE(frame.extra_planes.is_empty());
+    EXPECT_EQ(frame.pixels.bytes(), "\x0d\x2a\x47\x42\x64\x81\x9e\x50\xbb\xd8\xf5\x5d"_bytes);
+    decoder.rewind().unwrap();
+    EXPECT_TRUE(decoder.next_frame_f32().unwrap_err().is_LimitExceeded());
+}
+
 TEST(JxlChannels, FloatOutputPreservesChannelOrderAndCountsEverySample) {
     auto short_buffer =
         lijxl::Decoder::open(alpha_second, { .max_output_bytes = 71_usize }).unwrap();

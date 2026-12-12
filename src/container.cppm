@@ -21,7 +21,12 @@ struct ContainerState {
     mutable Buffer<Option<EncodedImage>> expanded {};
     mutable usize                        expanded_bytes {};
 
-    auto scan() -> JxlResult<empty>;
+    usize cursor {}, parts {}, part_bytes {}, expected_parts {}, stream_offset {};
+    bool  full {}, unordered {}, assembled {}, streaming {};
+
+    auto append(slice<u8> bytes) -> JxlResult<empty>;
+    auto scan(bool closed = true) -> JxlResult<empty>;
+    auto publish_part(const BoxInfo& box) -> JxlResult<empty>;
     auto assemble(usize count, usize size) -> JxlResult<empty>;
 };
 

@@ -13,8 +13,8 @@ sources = [
   "src/planes.cppm", "src/squeeze.cppm", "src/palette.cppm", "src/transforms.cppm",
   "src/channels.cppm", "src/compose.cppm", "src/splines.cppm", "src/noise.cppm", "src/filter.cppm",
   "src/output.cppm", "src/render.cppm", "src/streams.cppm",
-  "src/dct.cppm", "src/inverse.cppm", "src/quant.cppm", "src/hf.cppm", "src/lf.cppm", "src/vardct.cpp",
-  "src/container.cppm", "src/container.cpp", "src/gain_map.cpp", "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
+  "src/dct.cppm", "src/inverse.cppm", "src/quant.cppm", "src/hf.cppm", "src/lf.cppm", "src/progress.cppm", "src/vardct.cpp",
+  "src/container.cppm", "src/input.cppm", "src/container.cpp", "src/gain_map.cpp", "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
 ]
 
 [[test]]

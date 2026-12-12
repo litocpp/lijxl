@@ -166,8 +166,21 @@ void upsample_chroma(Buffer<FilterPixel>& colors, const Frame& frame) {
     }
 }
 
+auto convert_surface(Surface& image, const Frame& frame) -> JxlResult<empty> {
+    const auto& metadata = frame.metadata;
+    if (metadata.xyb) rstd_try(undo_opsin(image.colors.deref_mut(), metadata));
+    if (frame.ycbcr) {
+        for (auto& p : image.colors) {
+            const auto rgb = licolor::ycbcr601_full_range_to_rgb(
+                f32(p[usize(1)] + 128.0f / 255.0f), f32(p[usize()]), f32(p[usize(2)]));
+            for (usize c {}; c < usize(3); ++c) p[c] = rgb[c].to_primitive();
+        }
+    }
+    return Ok(empty {});
+}
+
 auto render(Buffer<FilterPixel> colors,
-            slice<Plane>        extra,
+            Buffer<Plane>       extra,
             const Frame&        frame,
             slice<float>        slopes,
             FrameTarget&        target,
@@ -181,7 +194,7 @@ auto render(Buffer<FilterPixel> colors,
         rstd_try(apply_filters(rstd::move(colors), width, height, frame.filter, slopes, work));
     Surface image { width, height, rstd::move(pixels) };
     if (! target.direct && ! extra.is_empty())
-        image.extra = rstd_try(collect_extra(extra, frame, work));
+        image.extra = rstd_try(collect_extra(extra.as_slice(), frame, work));
     if (frame.patches) rstd_try(apply_patches(image, frame, target, work));
     if (frame.splines) rstd_try(apply_splines(image, target, work));
     rstd_try(expand_surface(image, frame, work));
@@ -200,16 +213,9 @@ auto render(Buffer<FilterPixel> colors,
         target.pending_reference              = rstd_try(copy_surface(image, work));
         target.pending_reference.before_color = true;
     }
-    if (metadata.xyb) rstd_try(undo_opsin(image.colors.deref_mut(), metadata));
-    if (frame.ycbcr) {
-        for (auto& p : image.colors) {
-            const auto rgb = licolor::ycbcr601_full_range_to_rgb(
-                f32(p[usize(1)] + 128.0f / 255.0f), f32(p[usize()]), f32(p[usize(2)]));
-            for (usize c {}; c < usize(3); ++c) p[c] = rgb[c].to_primitive();
-        }
-    }
+    rstd_try(convert_surface(image, frame));
     if (target.direct)
-        return write_planes(extra, 0, 0, header, target.output, image.colors.as_slice());
+        return deliver_planes(rstd::move(extra), rstd::move(image.colors), header, target);
     target.rendered = rstd::move(image);
     return Ok(empty {});
 }

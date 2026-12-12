@@ -171,3 +171,33 @@ TEST(JxlPreview, DistinguishesTruncatedPreviewFromMissingMainFrame) {
     EXPECT_TRUE(only.preview().unwrap().is_some());
     EXPECT_TRUE(only.next_frame().unwrap_err().is_UnexpectedEof());
 }
+
+TEST(JxlPreview, StreamsBeforeMainFrame) {
+    using Kind   = lijxl::EventKind;
+    auto decoder = lijxl::Decoder::stream().unwrap();
+    decoder.feed(oriented.subslice(0_usize, 57_usize)).unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    auto preview = decoder.process().unwrap();
+    ASSERT_TRUE(preview.kind == Kind::Preview);
+    EXPECT_EQ(preview.frame->pixels.height(), 3_u32);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::NeedInput);
+    decoder.feed(oriented.subslice(57_usize, oriented.len() - 57_usize)).unwrap();
+    decoder.close_input().unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    auto frame = decoder.process().unwrap();
+    ASSERT_TRUE(frame.kind == Kind::Frame);
+    EXPECT_EQ(frame.frame->pixels.bytes(), main_pixels);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+}
+
+TEST(JxlPreview, OmitsUnrequestedPreviewPixelsUnderTheMainOutputLimit) {
+    auto decoder =
+        lijxl::Decoder::open(
+            large_preview, { .max_output_bytes = 3_usize }, {}, { .preview_events = false })
+            .unwrap();
+    using Kind = lijxl::EventKind;
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Frame);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+}

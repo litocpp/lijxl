@@ -3,8 +3,11 @@ module;
 module lijxl;
 import :common;
 import :container;
+import :input;
 import :output;
 import :compose;
+import :progress;
+import :render;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -64,30 +67,135 @@ auto Header::pixel_format() const noexcept -> licolor::PixelFormat {
     return alpha ? Format::Rgba8 : Format::Rgb8;
 }
 
+auto Animation::milliseconds(u32 ticks) const noexcept -> JxlResult<u32> {
+    const auto rate  = ticks_per_second_numerator.to_primitive();
+    const auto scale = ticks_per_second_denominator.to_primitive();
+    if (! rate || ! scale) return Err(Error::InvalidData());
+    const auto product = rstd::uint64_t(ticks.to_primitive()) * scale;
+    if (product / rate > 0xffffffffu / 1000) return Err(Error::LimitExceeded());
+    const auto ms = product / rate * 1000 + (product % rate * 1000 + rate / 2) / rate;
+    if (ms > 0xffffffffu) return Err(Error::LimitExceeded());
+    return Ok(u32(static_cast<unsigned>(ms)));
+}
+
+enum class Request
+{
+    Canvas,
+    Preview,
+    Event,
+    Layer
+};
+
 struct DecoderState {
     Container                     file;
-    Workspace&                    work;
-    Bits                          bits;
-    ParsedMetadata                metadata;
-    usize                         max_output_bytes;
-    usize                         remaining_frames;
-    usize                         max_icc_bytes;
-    Header                        output_header = metadata.image.header;
+    ContainerState&               source;
+    Workspace&                    work             = source.work;
+    usize                         max_output_bytes = source.limits.max_output_bytes;
+    usize                         remaining_frames = source.limits.max_frames;
+    usize                         max_icc_bytes    = source.limits.max_icc_bytes;
+    ParsedMetadata                metadata {};
+    Header                        canvas {}, output_header {};
     Option<licolor::icc::Profile> output_profile {};
     OutputMapping                 mapping {};
-    FrameTarget                   target {};
-    bool                          preview_pending = metadata.image.header.preview.is_some();
-    bool                          started {}, done {}, failed {};
+    OutputOptions                 options {};
+    OutputWindow                  window {};
+    CodestreamInput               input { source };
+    bool                 ready {}, announced {}, preview_pending {}, started {}, done {}, failed {};
+    usize                first_frame {}, index {};
+    Option<Frame>        pending {};
+    Progress             progress {};
+    FrameTarget          target {};
+    Option<Surface>      prepared {};
+    Option<NativePixels> native {};
+    DecodeEvent          event { EventKind::NeedInput };
 
+    auto parse_header() -> JxlResult<bool>;
+    auto begin_frame() -> JxlResult<bool>;
+    auto configure(Header header, OutputOptions selection) -> JxlResult<empty>;
     auto set_color(ColorDescription color, bool grayscale, Option<licolor::icc::Profile> profile)
         -> JxlResult<empty>;
-    template<typename T>
-    auto next(SharedAllocator output, bool preview = false) -> JxlResult<Option<T>>;
-    template<typename T>
-    auto advance(SharedAllocator output, bool preview) -> JxlResult<Option<T>>;
     auto create_frame(const Header& header, FrameInfo info, SharedAllocator output) const
         -> JxlResult<DecodedFrame>;
+    auto dc_snapshot(const Frame& frame, SharedAllocator output) -> JxlResult<DecodedFrame>;
+    auto layer_image(const Frame& frame, const Surface& rendered, SharedAllocator output)
+        -> JxlResult<DecodedFrame>;
+    auto pass_limit(const Frame& frame, bool events, bool blend) const -> unsigned;
+    template<typename T>
+    auto next(SharedAllocator output, Request request = Request::Canvas) -> JxlResult<Option<T>>;
+    template<typename T>
+    auto advance(SharedAllocator output, Request request) -> JxlResult<Option<T>>;
 };
+
+auto DecoderState::configure(Header header, OutputOptions selection) -> JxlResult<empty> {
+    if (selection.downsample == u32()) return Err(Error::InvalidData());
+    auto result = header;
+    if (selection.keep_orientation) {
+        result.width               = header.coded_width();
+        result.height              = header.coded_height();
+        result.orientation_applied = false;
+        if (result.preview.is_some() && header.source_orientation > u8(4))
+            rstd::mem::swap(result.preview->width, result.preview->height);
+    }
+    auto rect = PixelRegion { {}, {}, result.width, result.height };
+    if (selection.region.is_some()) rect = *selection.region;
+    if (rect.width == u32() || rect.height == u32() || rect.x > result.width ||
+        rect.y > result.height || rect.width > result.width - rect.x ||
+        rect.height > result.height - rect.y)
+        return Err(Error::InvalidData());
+    result.width  = (rect.width - u32(1)) / selection.downsample + u32(1);
+    result.height = (rect.height - u32(1)) / selection.downsample + u32(1);
+    if (! fits_output(result,
+                      selection.extra_planes ? metadata.image.extra : slice<ExtraChannelInfo> {},
+                      max_output_bytes))
+        return Err(Error::LimitExceeded());
+    canvas        = header;
+    output_header = result;
+    options       = selection;
+    window        = { rect.x.to_primitive(),
+                      rect.y.to_primitive(),
+                      selection.downsample.to_primitive(),
+                      selection.keep_orientation };
+    return Ok(empty {});
+}
+
+auto DecoderState::parse_header() -> JxlResult<bool> {
+    auto parsed = rstd_try(input.parse<ParsedMetadata>([&](Bits& bits) {
+        return read_metadata(bits, work, max_icc_bytes);
+    }));
+    if (parsed.is_none()) return Ok(false);
+    metadata    = parsed.unwrap();
+    first_frame = input.offset;
+    rstd_try(configure(metadata.image.header, options));
+    preview_pending = metadata.image.header.preview.is_some();
+    ready           = true;
+    return Ok(true);
+}
+
+auto DecoderState::begin_frame() -> JxlResult<bool> {
+    if (remaining_frames == usize()) return Err(Error::LimitExceeded());
+    auto image = metadata.image;
+    if (preview_pending) {
+        image.header.width  = image.header.preview->width;
+        image.header.height = image.header.preview->height;
+    }
+    pending = rstd_try(input.parse<Frame>([&](Bits& bits) {
+        return read_frame_header(bits, image, work, preview_pending);
+    }));
+    if (pending.is_none()) return Ok(false);
+    --remaining_frames;
+    const auto& frame = *pending;
+    if (frame.use_dc && target.pyramid[usize(frame.dc_level)].is_empty())
+        return Err(Error::InvalidData());
+    if (frame.dc_level && ! target.pyramid[usize(frame.dc_level - 1)].is_empty())
+        return Err(Error::InvalidData());
+    // Noise seeds advance once per encoded frame, even across input stalls.
+    if (! preview_pending && frame.displayed()) {
+        ++target.visible_index;
+        target.hidden_index = 0;
+    } else
+        ++target.hidden_index;
+    return Ok(true);
+}
 
 Decoder::Decoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
 }
@@ -99,36 +207,75 @@ auto Decoder::operator=(Decoder&& other) noexcept -> Decoder& {
 }
 Decoder::~Decoder() = default;
 
-auto Decoder::open(Container file) -> JxlResult<Decoder> {
+auto Decoder::make(Container file, OutputOptions options) -> JxlResult<Decoder> {
     if (file.state_.is_none()) return Err(Error::InvalidState());
-    auto&      source = *file.state_;
-    const auto limits = source->limits;
-    auto&      work   = source->work;
-    Bits       bits(source->stream);
-    auto       metadata = rstd_try(read_metadata(bits, work, limits.max_icc_bytes));
-    if (! fits_output(metadata.image.header, metadata.image.extra, limits.max_output_bytes))
-        return Err(Error::LimitExceeded());
-    auto working = source->upstream.clone();
-    auto state   = Storage::try_make_in(rstd::move(working),
-                                        DecoderState { rstd::move(file),
-                                                       work,
-                                                       bits,
-                                                       rstd::move(metadata),
-                                                       limits.max_output_bytes,
-                                                       limits.max_frames,
-                                                       limits.max_icc_bytes });
+    auto& source = **file.state_;
+    auto  state =
+        Storage::try_make_in(source.upstream.clone(), DecoderState { rstd::move(file), source });
     if (state.is_err()) return Err(Error::Allocation());
+    (*state)->options = options;
     return Ok(Decoder(state.unwrap()));
 }
 
-auto Decoder::open(slice<u8> input, DecodeLimits limits, SharedAllocator working)
+auto Decoder::open(Container file, OutputOptions options) -> JxlResult<Decoder> {
+    auto decoder = rstd_try(make(rstd::move(file), options));
+    rstd_try((*decoder.state_)->parse_header());
+    return Ok(rstd::move(decoder));
+}
+
+auto Decoder::open(slice<u8>       input,
+                   DecodeLimits    limits,
+                   SharedAllocator working,
+                   OutputOptions   options) -> JxlResult<Decoder> {
+    return open(rstd_try(Container::open(input, limits, rstd::move(working))), options);
+}
+
+auto Decoder::stream(DecodeLimits limits, SharedAllocator working, OutputOptions options)
     -> JxlResult<Decoder> {
-    return open(rstd_try(Container::open(input, limits, rstd::move(working))));
+    return make(rstd_try(Container::prepare({}, {}, limits, rstd::move(working), true)), options);
+}
+
+auto Decoder::pull(Box<dyn<rstd::io::Read>, SharedAllocator> input,
+                   DecodeLimits                              limits,
+                   SharedAllocator                           working,
+                   OutputOptions                             options) -> JxlResult<Decoder> {
+    auto  decoder      = rstd_try(stream(limits, rstd::move(working), options));
+    auto& state        = **decoder.state_;
+    state.input.reader = Some(rstd::move(input));
+    rstd_try(state.parse_header());
+    return Ok(rstd::move(decoder));
+}
+
+auto Decoder::feed(slice<u8> bytes) & -> JxlResult<empty> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto& state = **state_;
+    if (state.input.closed || state.failed || state.input.reader.is_some())
+        return Err(Error::InvalidState());
+    rstd_try(state.source.append(bytes));
+    state.input.dirty = true;
+    return Ok(empty {});
+}
+
+auto Decoder::close_input() & -> JxlResult<empty> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto& state = **state_;
+    if (state.input.closed || state.failed || state.input.reader.is_some())
+        return Err(Error::InvalidState());
+    state.input.closed = state.input.dirty = true;
+    return Ok(empty {});
+}
+
+auto Decoder::set_output(OutputOptions options) & -> JxlResult<empty> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto& state = **state_;
+    if (state.started || state.failed || ! state.ready) return Err(Error::InvalidState());
+    return state.configure(state.canvas, options);
 }
 
 auto Decoder::container() const& noexcept -> const Container& {
     static const Container empty_file;
-    return state_.is_some() ? (*state_)->file : empty_file;
+    return state_.is_some() && (*state_)->input.closed && ! (*state_)->input.dirty ? (*state_)->file
+                                                                                   : empty_file;
 }
 
 auto Decoder::info() const& noexcept -> const Header& {
@@ -147,7 +294,7 @@ auto Decoder::pixel_icc() const& noexcept -> Option<licolor::icc::ProfileView> {
 }
 
 auto Decoder::color_encoding(SharedAllocator allocator) const -> JxlResult<licolor::ColorEncoding> {
-    if (state_.is_none()) return Err(Error::InvalidState());
+    if (state_.is_none() || ! (*state_)->ready) return Err(Error::InvalidState());
     return pixel_encoding(info(), pixel_icc(), rstd::move(allocator));
 }
 
@@ -166,7 +313,7 @@ auto Image::color_encoding(SharedAllocator allocator) const -> JxlResult<licolor
 auto DecoderState::set_color(ColorDescription              color,
                              bool                          grayscale,
                              Option<licolor::icc::Profile> profile) -> JxlResult<empty> {
-    if (started || failed) return Err(Error::InvalidState());
+    if (! ready || started || failed) return Err(Error::InvalidState());
     if ((color.transfer_function == TransferFunction::Icc) != profile.is_some() ||
         (color.transfer_function != TransferFunction::Gamma && color.gamma != u32()))
         return Err(Error::InvalidData());
@@ -179,8 +326,6 @@ auto DecoderState::set_color(ColorDescription              color,
     header.grayscale           = grayscale;
     header.transfer_function   = color.transfer_function;
     header.gamma               = color.gamma;
-    if (! fits_output(header, metadata.image.extra, max_output_bytes))
-        return Err(Error::LimitExceeded());
     auto destination = rstd_try(pixel_encoding(header, profile_view(profile), work.allocator()));
     if (destination.is_cmyk()) return Err(Error::Unsupported());
     auto encoding =
@@ -188,9 +333,10 @@ auto DecoderState::set_color(ColorDescription              color,
     auto transform = licolor::ColorTransform::make(
         rstd::move(encoding), rstd::move(destination), color.rendering_intent);
     if (transform.is_err()) return Err(color_error(transform.unwrap_err()));
+    rstd_try(configure(header, options));
     mapping.transform = Some(transform.unwrap());
     output_profile    = rstd::move(profile);
-    output_header     = header;
+
     return Ok(empty {});
 }
 
@@ -223,6 +369,10 @@ auto Decoder::extra_channels() const& noexcept -> slice<ExtraChannelInfo> {
 
 auto DecoderState::create_frame(const Header& header, FrameInfo info, SharedAllocator output) const
     -> JxlResult<DecodedFrame> {
+    if (! fits_output(header,
+                      options.extra_planes ? metadata.image.extra : slice<ExtraChannelInfo> {},
+                      max_output_bytes))
+        return Err(Error::LimitExceeded());
     auto allocate = [&](licolor::PixelFormat format) -> JxlResult<licolor::PixelBuffer> {
         auto storage = licolor::PixelBuffer::make(
             header.width, header.height, format, max_output_bytes, output.clone());
@@ -237,8 +387,10 @@ auto DecoderState::create_frame(const Header& header, FrameInfo info, SharedAllo
     };
     auto               pixels = rstd_try(allocate(header.pixel_format()));
     Buffer<ExtraPlane> planes(output.clone());
-    const auto         interleaved = header.interleaved_extra();
-    const auto         count       = metadata.extra.len() - usize(unsigned(interleaved.is_some()));
+    if (! options.extra_planes)
+        return Ok(DecodedFrame { rstd::move(info), rstd::move(pixels), rstd::move(planes) });
+    const auto interleaved = header.interleaved_extra();
+    const auto count       = metadata.extra.len() - usize(unsigned(interleaved.is_some()));
     if (planes.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
     for (usize i {}; i < metadata.extra.len(); ++i) {
         if (interleaved.is_some() && *interleaved == i) continue;
@@ -270,111 +422,362 @@ auto can_write_direct(const Frame& frame) -> bool {
 }
 } // namespace
 
-template<typename T>
-auto DecoderState::advance(SharedAllocator output, bool want_preview) -> JxlResult<Option<T>> {
-    if (want_preview && ! preview_pending) return Ok(Option<T> {});
-    started = true;
-    while (! done) {
-        if (remaining_frames == usize()) return Err(Error::LimitExceeded());
-        --remaining_frames;
-        const bool preview = preview_pending;
-        auto       image   = metadata.image;
-        auto&      canvas  = image.header;
-        if (preview) {
-            canvas.width    = canvas.preview->width;
-            canvas.height   = canvas.preview->height;
-            preview_pending = false;
-        }
-        auto frame = rstd_try(read_frame(bits, image, work, preview));
-        if (! preview && frame.info.is_last && bits.remaining() != usize())
-            return Err(Error::InvalidData());
-        if (frame.use_dc && target.pyramid[usize(frame.dc_level)].is_empty())
-            return Err(Error::InvalidData());
-        if (frame.dc_level && ! target.pyramid[usize(frame.dc_level - 1)].is_empty())
-            return Err(Error::InvalidData());
+auto DecoderState::dc_snapshot(const Frame& frame, SharedAllocator output)
+    -> JxlResult<DecodedFrame> {
+    const auto& data = target.pyramid[usize(frame.dc_level - 1)];
+    Surface     reduced { frame.output_width,
+                          frame.output_height,
+                          rstd_try(work.reserve<FilterPixel>(data.len())) };
+    reduced.colors.extend_from_slice(data.as_slice());
+    rstd_try(convert_surface(reduced, frame));
+    auto       header  = canvas;
+    const bool rotated = header.source_orientation > u8(4);
+    header.width       = u32(rotated ? reduced.height : reduced.width);
+    header.height      = u32(rotated ? reduced.width : reduced.height);
+    auto destination   = header;
+    if (options.keep_orientation) {
+        destination.width  = header.coded_width();
+        destination.height = header.coded_height();
+    }
+    auto image = rstd_try(create_frame(destination, {}, rstd::move(output)));
+    rstd_try(
+        write_canvas(reduced, header, {}, mapping, { 0, 0, 1, options.keep_orientation }, image));
+    return Ok(rstd::move(image));
+}
 
-        // Noise seeds count all encoded frames, including skipped previews and noiseless layers.
-        if (! preview && frame.displayed()) {
-            ++target.visible_index;
-            target.hidden_index = 0;
-        } else {
-            ++target.hidden_index;
-        }
-        if (preview && ! want_preview) continue;
+auto DecoderState::layer_image(const Frame& frame, const Surface& rendered, SharedAllocator output)
+    -> JxlResult<DecodedFrame> {
+    auto raw               = canvas;
+    raw.source_orientation = u8(1);
+    raw.width              = u32(frame.output_width);
+    raw.height             = u32(frame.output_height);
+    auto decoded           = rstd_try(create_frame(raw, {}, rstd::move(output)));
+    if (rendered.before_color) {
+        auto converted = rstd_try(copy_surface(rendered, work));
+        rstd_try(convert_surface(converted, frame));
+        rstd_try(write_canvas(converted, raw, metadata.image.extra, mapping, {}, decoded));
+    } else
+        rstd_try(write_canvas(rendered, raw, metadata.image.extra, mapping, {}, decoded));
+    return Ok(rstd::move(decoded));
+}
+
+auto DecoderState::pass_limit(const Frame& frame, bool events, bool blend) const -> unsigned {
+    const auto count = frame.grid.passes.count;
+    if (! events || options.detail == ProgressiveDetail::Frames || preview_pending ||
+        ! frame.displayed() || blend || frame.skip_progressive || frame.patches || frame.splines ||
+        frame.save_before || ! frame.grid.first_group())
+        return count;
+    if (! frame.modular && ! progress.started) return 0;
+    return options.detail == ProgressiveDetail::Dc ? count : progress.completed + 1;
+}
+
+template<typename T>
+auto DecoderState::advance(SharedAllocator output, Request request) -> JxlResult<Option<T>> {
+    const bool     events       = request == Request::Event;
+    const bool     layers       = request == Request::Layer;
+    const bool     want_preview = request == Request::Preview;
+    constexpr bool integer      = rstd::mtp::same_as<T, DecodedFrame>;
+    constexpr bool prepare      = rstd::mtp::same_as<T, FrameInfo>;
+    constexpr bool skip         = rstd::mtp::same_as<T, empty>;
+    event                       = DecodeEvent { EventKind::NeedInput, {}, index };
+    rstd_try(input.refresh());
+    if (! ready && ! rstd_try(parse_header())) return Ok(Option<T> {});
+    if (events && ! announced) {
+        announced  = true;
+        event.kind = EventKind::BasicInfo;
+        return Ok(Option<T> {});
+    }
+    if (want_preview && ! preview_pending) return Ok(Option<T> {});
+    started = announced = true;
+    prepared            = None();
+    native              = None();
+    while (! done) {
+        const bool preview = preview_pending;
+        const bool fresh   = pending.is_none();
+        if (fresh && ! rstd_try(begin_frame())) return Ok(Option<T> {});
+        auto&      frame     = *pending;
         const bool displayed = preview || frame.displayed();
-        const bool last      = ! preview && frame.info.is_last;
-        const bool blend =
-            ! frame.reference_only && ! frame.dc_level && needs_compositing(frame, canvas);
-        auto destination   = output_header;
-        destination.width  = canvas.width;
-        destination.height = canvas.height;
+        const bool layer     = layers && ! preview && ! frame.dc_level && ! frame.reference_only;
+        const bool blend     = ! preview && ! frame.reference_only && ! frame.dc_level &&
+                               needs_compositing(frame, metadata.image.header);
+        const auto count     = frame.grid.passes.count;
+        event.total_passes   = count;
+        event.dc_level       = frame.dc_level;
+        if (events && fresh && ! preview && displayed) {
+            event.kind = EventKind::FrameHeader;
+            return Ok(Option<T> {});
+        }
+        if (frame.sections.len() == usize()) {
+            auto table = rstd_try(input.parse<Sections>([&](Bits& bits) {
+                return read_sections(bits, frame.grid, work);
+            }));
+            if (table.is_none()) return Ok(Option<T> {});
+            frame.sections = table.unwrap();
+            if (frame.sections.total > usize::MAX - input.offset)
+                return Err(Error::LimitExceeded());
+        }
+        const auto passes  = pass_limit(frame, events, blend);
+        const bool partial = passes < count;
+        const auto end     = input.offset + frame.sections.required[usize(passes)];
+        if (! rstd_try(input.ensure(end))) return Ok(Option<T> {});
+        if (preview && ! want_preview && (! events || ! options.preview_events)) {
+            input.offset    = end;
+            pending         = None();
+            preview_pending = false;
+            continue;
+        }
+        const bool last = ! preview && frame.info.is_last;
+        if (last && ! partial && source.stream.len() != end) return Err(Error::InvalidData());
+        frame.sections.bytes = source.stream.subslice(input.offset, end - input.offset);
+        auto header          = canvas;
+        auto destination     = output_header;
+        target.window        = window;
+        if (preview) {
+            header.width       = canvas.preview->width;
+            header.height      = canvas.preview->height;
+            destination.width  = output_header.preview->width;
+            destination.height = output_header.preview->height;
+            target.window      = { 0, 0, 1, options.keep_orientation };
+        }
         Option<T> result;
-        if constexpr (rstd::mtp::same_as<T, DecodedFrame>) {
-            if (preview && ! fits_output(destination, image.extra, max_output_bytes))
-                return Err(Error::LimitExceeded());
-            target.direct =
-                displayed && ! blend && mapping.transform.is_none() && can_write_direct(frame);
+        target.direct = false;
+        if constexpr (integer || prepare) {
+            target.direct = displayed && ! layers && ! partial && ! blend &&
+                            mapping.transform.is_none() && can_write_direct(frame);
             if (target.direct) {
-                result = Some(
-                    rstd_try(create_frame(canvas, rstd::move(frame.info), rstd::move(output))));
-                target.output = result->pixels.view_mut();
+                if constexpr (prepare) {
+                    target.capture = Some(NativePixels {});
+                } else {
+                    result        = Some(rstd_try(
+                        create_frame(destination, rstd::move(frame.info), rstd::move(output))));
+                    target.output = result->pixels.view_mut();
+                }
             }
-        } else {
-            if (displayed && ! fits_float_output<T>(destination, image.extra, max_output_bytes))
+        } else if constexpr (! prepare && ! skip) {
+            if (displayed &&
+                ! fits_float_output<T>(destination, metadata.image.extra, max_output_bytes))
                 return Err(Error::LimitExceeded());
-            target.direct = false;
         }
         if (frame.modular)
-            rstd_try(decode_modular(frame, target, work));
+            rstd_try(decode_modular(frame, target, work, progress, passes));
         else
-            rstd_try(decode_vardct(frame, target, work));
-        if (frame.dc_level) continue;
-        for (auto& level : target.pyramid) level = Buffer<FilterPixel> {};
-        done = last;
-        if (target.direct) {
-            target.output = {};
-            return Ok(rstd::move(result));
-        }
-
-        auto rendered = rstd::move(target.rendered);
-        if (blend && ! rendered.before_color)
-            rendered = rstd_try(blend_frame(rstd::move(rendered), canvas, frame, target, work));
-        const bool save = ! preview && frame.can_reference();
-        if (displayed) {
-            if constexpr (rstd::mtp::same_as<T, DecodedFrame>) {
-                result = Some(rstd_try(
-                    create_frame(destination, rstd::move(frame.info), rstd::move(output))));
-                rstd_try(write_canvas(rendered, destination, image.extra, mapping, *result));
-            } else {
-                result = Some(rstd_try(write_float_canvas<T>(rendered,
-                                                             destination,
-                                                             image.extra,
-                                                             mapping,
-                                                             rstd::move(frame.info),
-                                                             rstd::move(output))));
+            rstd_try(decode_vardct(frame, target, work, progress, passes));
+        frame.sections.bytes   = {};
+        event.completed_passes = passes;
+        if (partial) {
+            if constexpr (integer) {
+                event.kind   = EventKind::Progression;
+                auto surface = rstd::move(target.rendered);
+                auto image   = rstd_try(create_frame(destination, {}, rstd::move(output)));
+                rstd_try(
+                    write_canvas(surface, header, metadata.image.extra, mapping, window, image));
+                return Ok(Some(rstd::move(image)));
             }
         }
-        if (save) {
-            auto& saved = frame.save_before && displayed ? target.pending_reference : rendered;
-            target.references[usize(frame.save_as)] = rstd::move(saved);
+        input.offset    = end;
+        progress        = Progress {};
+        preview_pending = false;
+        if (frame.dc_level) {
+            if constexpr (integer) {
+                if (events && options.detail != ProgressiveDetail::Frames &&
+                    metadata.image.extra.is_empty()) {
+                    auto image             = rstd_try(dc_snapshot(frame, rstd::move(output)));
+                    event.kind             = EventKind::Progression;
+                    event.completed_passes = 0;
+                    pending                = None();
+                    return Ok(Some(rstd::move(image)));
+                }
+            }
+            pending = None();
+            continue;
         }
-        if (displayed) return Ok(rstd::move(result));
+        for (auto& level : target.pyramid) level = Buffer<FilterPixel> {};
+        done = last;
+        if (last && input.reader.is_some()) rstd_try(input.finish());
+        const bool save = ! preview && frame.can_reference();
+        if (! target.direct) {
+            auto rendered = rstd::move(target.rendered);
+            if constexpr (integer) {
+                if (layer)
+                    result = Some(rstd_try(layer_image(frame, rendered, rstd::move(output))));
+            }
+            if (blend && ! rendered.before_color)
+                rendered = rstd_try(
+                    blend_frame(rstd::move(rendered), metadata.image.header, frame, target, work));
+            if constexpr (integer) {
+                if (layer) {
+                    frame.info.layer = Some(LayerInfo { frame.x0,
+                                                        frame.y0,
+                                                        u32(frame.output_width),
+                                                        u32(frame.output_height),
+                                                        frame.blend,
+                                                        frame.save_as,
+                                                        frame.save_before,
+                                                        rstd::move(frame.extra_blend) });
+                    result->info     = rstd::move(frame.info);
+                } else if (displayed) {
+                    result = Some(rstd_try(
+                        create_frame(destination, rstd::move(frame.info), rstd::move(output))));
+                    rstd_try(write_canvas(
+                        rendered, header, metadata.image.extra, mapping, target.window, *result));
+                }
+            } else if (displayed) {
+                if constexpr (prepare) {
+                    result = Some(rstd::move(frame.info));
+                    if (save && ! frame.save_before)
+                        prepared = Some(rstd_try(copy_surface(rendered, work)));
+                    else
+                        prepared = Some(rstd::move(rendered));
+                } else if constexpr (skip) {
+                    result = Some(empty {});
+                } else {
+                    result = Some(rstd_try(write_float_canvas<T>(rendered,
+                                                                 header,
+                                                                 metadata.image.extra,
+                                                                 mapping,
+                                                                 destination,
+                                                                 target.window,
+                                                                 rstd::move(frame.info),
+                                                                 rstd::move(output))));
+                }
+            }
+            if (save) {
+                auto& saved = frame.save_before && displayed ? target.pending_reference : rendered;
+                target.references[usize(frame.save_as)] = rstd::move(saved);
+            }
+        } else if constexpr (prepare) {
+            native = target.capture.take();
+            result = Some(rstd::move(frame.info));
+        } else
+            target.output = {};
+        pending = None();
+        if (displayed && ! preview) ++index;
+        if (result.is_some()) {
+            event.kind = preview ? EventKind::Preview : EventKind::Frame;
+            return Ok(rstd::move(result));
+        }
     }
+    rstd_try(input.finish());
+    if (input.closed) event.kind = EventKind::Done;
     return Ok(Option<T> {});
 }
 
 template<typename T>
-auto DecoderState::next(SharedAllocator output, bool preview) -> JxlResult<Option<T>> {
-    if (failed) return Err(Error::InvalidState());
-    auto result = advance<T>(rstd::move(output), preview);
-    if (result.is_err()) failed = true;
+auto DecoderState::next(SharedAllocator output, Request request) -> JxlResult<Option<T>> {
+    if (failed || (request != Request::Event && ! input.closed && input.reader.is_none()))
+        return Err(Error::InvalidState());
+    auto result = advance<T>(rstd::move(output), request);
+    if (result.is_err()) {
+        failed   = true;
+        pending  = None();
+        progress = Progress {};
+        prepared = None();
+        native   = None();
+    }
     if (done || failed) target = FrameTarget {};
     return result;
 }
 
+auto Decoder::process(SharedAllocator output) & -> JxlResult<DecodeEvent> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto& state  = **state_;
+    auto  pixels = rstd_try(state.next<DecodedFrame>(rstd::move(output), Request::Event));
+    auto  event  = rstd::move(state.event);
+    event.frame  = rstd::move(pixels);
+    return Ok(rstd::move(event));
+}
+
+auto Decoder::pending_frame() const& noexcept -> Option<ref<FrameInfo>> {
+    if (state_.is_none() || (*state_)->preview_pending || (*state_)->pending.is_none() ||
+        ! (*state_)->pending->displayed())
+        return {};
+    return Some(ref<FrameInfo>::from_ref((*state_)->pending->info));
+}
+
+auto Decoder::frame_index() const noexcept -> usize {
+    return state_.is_some() ? (*state_)->index : usize();
+}
+
+auto Decoder::loop_count() const noexcept -> u32 {
+    return info().animation.is_some() ? info().animation->loops : u32(1);
+}
+
+auto Decoder::skip_frames(usize count) & -> JxlResult<usize> {
+    if (state_.is_none() || (*state_)->failed) return Err(Error::InvalidState());
+    usize skipped {};
+    while (skipped < count) {
+        if (rstd_try((*state_)->next<empty>({})).is_none()) break;
+        ++skipped;
+    }
+    return Ok(skipped);
+}
+
+auto Decoder::rewind() & -> JxlResult<empty> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto& s = **state_;
+    if (! s.ready || s.failed) return Err(Error::InvalidState());
+    s.target   = FrameTarget {};
+    s.progress = Progress {};
+    s.pending  = None();
+    s.prepared = None();
+    s.native   = None();
+    s.input.rewind(s.first_frame);
+    s.index            = usize();
+    s.remaining_frames = s.source.limits.max_frames;
+    s.preview_pending  = s.metadata.image.header.preview.is_some();
+    s.started = s.announced = s.done = false;
+    return Ok(empty {});
+}
+
+auto Decoder::seek_frame(usize index) & -> JxlResult<bool> {
+    if (state_.is_none() || (*state_)->failed || ! (*state_)->ready ||
+        (! (*state_)->input.closed && (*state_)->input.reader.is_none()))
+        return Err(Error::InvalidState());
+    if (index < frame_index()) rstd_try(rewind());
+    rstd_try(skip_frames(index - frame_index()));
+    return Ok(! (*state_)->done);
+}
+
+auto Decoder::next_layer(SharedAllocator output) & -> JxlResult<Option<DecodedFrame>> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    return (*state_)->next<DecodedFrame>(rstd::move(output), Request::Layer);
+}
+
+auto Decoder::prepare_frame() & -> JxlResult<Option<FrameInfo>> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    return (*state_)->next<FrameInfo>({});
+}
+
+auto Decoder::read_region(u32 x, u32 y, licolor::PixelViewMut output) const& -> JxlResult<empty> {
+    if (state_.is_none() || ((*state_)->prepared.is_none() && (*state_)->native.is_none()))
+        return Err(Error::InvalidState());
+    const auto& s = **state_;
+    const auto& h = s.output_header;
+    if (output.validate().is_err() || output.format != h.pixel_format() || x > h.width ||
+        y > h.height || output.width > h.width - x || output.height > h.height - y)
+        return Err(Error::InvalidData());
+    auto selected = s.window;
+    selected.x += x.to_primitive() * selected.step;
+    selected.y += y.to_primitive() * selected.step;
+    if (s.native.is_some())
+        return write_planes(s.native->planes.as_slice(),
+                            0,
+                            0,
+                            s.canvas,
+                            output,
+                            selected,
+                            s.native->colors.as_slice());
+    return write_pixels(*s.prepared, s.canvas, s.metadata.image.extra, s.mapping, selected, output);
+}
+
+auto Decoder::read_row(u32 y, mut_ref<u8[]> output) const& -> JxlResult<empty> {
+    return read_region(
+        {}, y, { info().width, u32(1), info().pixel_format(), output.len(), output });
+}
+
 auto Decoder::preview(SharedAllocator output) & -> JxlResult<Option<DecodedFrame>> {
     if (state_.is_none()) return Err(Error::InvalidState());
-    return (*state_)->next<DecodedFrame>(rstd::move(output), true);
+    return (*state_)->next<DecodedFrame>(rstd::move(output), Request::Preview);
 }
 
 auto Decoder::next_frame(SharedAllocator output) & -> JxlResult<Option<DecodedFrame>> {

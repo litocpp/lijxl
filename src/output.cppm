@@ -16,29 +16,74 @@ auto quantize(float sample, unsigned target) -> unsigned {
         .to_primitive();
 }
 
+struct TileBounds {
+    unsigned x_begin, x_end, y_begin, y_end;
+    unsigned x0, y0, width, height;
+    bool     flip_x, flip_y, transpose;
+
+    auto empty() const noexcept -> bool { return x_begin >= x_end || y_begin >= y_end; }
+};
+
+auto tile_bounds(unsigned      left,
+                 unsigned      top,
+                 unsigned      tile_width,
+                 unsigned      tile_height,
+                 const Header& header,
+                 OutputWindow  window,
+                 u32           out_width,
+                 u32           out_height) -> TileBounds {
+    const auto width       = header.coded_width().to_primitive(),
+               height      = header.coded_height().to_primitive();
+    const auto orientation = window.raw ? 1 : header.source_orientation.to_primitive();
+    const bool flip_x =
+        orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;
+    const bool flip_y =
+        orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    const bool transpose = orientation > 4;
+    const auto x0        = transpose ? window.y : window.x;
+    const auto y0        = transpose ? window.x : window.y;
+    const auto columns   = (transpose ? out_height : out_width).to_primitive();
+    const auto rows      = (transpose ? out_width : out_height).to_primitive();
+    auto       first     = [&](unsigned a, unsigned origin) {
+        return a <= origin ? 0u : 1u + (a - origin - 1u) / window.step;
+    };
+    const auto x_min = flip_x ? width - left - tile_width : left;
+    const auto y_min = flip_y ? height - top - tile_height : top;
+    return { first(x_min, x0),
+             rstd::min(columns, first(x_min + tile_width, x0)),
+             first(y_min, y0),
+             rstd::min(rows, first(y_min + tile_height, y0)),
+             x0,
+             y0,
+             width,
+             height,
+             flip_x,
+             flip_y,
+             transpose };
+}
+
 void visit_region(unsigned      left,
                   unsigned      top,
                   unsigned      tile_width,
                   unsigned      tile_height,
                   const Header& header,
+                  OutputWindow  window,
+                  u32           out_width,
+                  u32           out_height,
                   usize         stride,
                   usize         step,
                   auto          visit) {
-    const auto width       = header.coded_width().to_primitive(),
-               height      = header.coded_height().to_primitive();
-    const auto orientation = header.source_orientation.to_primitive();
-    const bool flip_x =
-        orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;
-    const bool flip_y =
-        orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
-    const auto x_step = orientation > 4 ? stride : step;
-    const auto y_step = orientation > 4 ? step : stride;
-    usize      index {};
-    for (unsigned y = 0; y < tile_height; ++y) {
-        const auto row = usize(flip_y ? height - 1 - (top + y) : top + y) * y_step;
-        for (unsigned x = 0; x < tile_width; ++x, ++index) {
-            const auto dest = row + usize(flip_x ? width - 1 - (left + x) : left + x) * x_step;
-            visit(index, dest);
+    const auto b =
+        tile_bounds(left, top, tile_width, tile_height, header, window, out_width, out_height);
+    const auto x_step = b.transpose ? stride : step;
+    const auto y_step = b.transpose ? step : stride;
+    for (unsigned y = b.y_begin; y < b.y_end; ++y) {
+        const auto v   = b.y0 + y * window.step;
+        const auto row = usize((b.flip_y ? b.height - 1 - v : v) - top) * usize(tile_width);
+        for (unsigned x = b.x_begin; x < b.x_end; ++x) {
+            const auto u = b.x0 + x * window.step;
+            visit(row + usize((b.flip_x ? b.width - 1 - u : u) - left),
+                  usize(y) * y_step + usize(x) * x_step);
         }
     }
 }
@@ -49,6 +94,7 @@ void write_region(unsigned              left,
                   unsigned              tile_height,
                   const Header&         header,
                   licolor::PixelViewMut output,
+                  OutputWindow          window,
                   auto                  sample) {
     const auto layout = licolor::pixel_layout(output.format);
     const auto wide   = layout.bytes_per_sample == usize(2);
@@ -58,6 +104,9 @@ void write_region(unsigned              left,
                  tile_width,
                  tile_height,
                  header,
+                 window,
+                 output.width,
+                 output.height,
                  output.stride,
                  layout.channels * layout.bytes_per_sample,
                  [&](usize index, usize dest) {
@@ -78,6 +127,7 @@ auto write_planes(slice<Plane>          planes,
                   unsigned              top,
                   const Header&         header,
                   licolor::PixelViewMut output,
+                  OutputWindow          window,
                   slice<FilterPixel>    filtered = {}) -> JxlResult<empty> {
     const auto layout        = licolor::pixel_layout(output.format);
     const auto colors        = header.grayscale ? usize(1) : usize(3);
@@ -105,6 +155,7 @@ auto write_planes(slice<Plane>          planes,
                  tile_height,
                  header,
                  output,
+                 window,
                  [&](usize index, usize c, unsigned target) {
                      if (c < integer_start) return quantize(filtered[index][c], target);
                      const auto& format = c == colors ? alpha : color;
@@ -117,6 +168,19 @@ auto write_planes(slice<Plane>          planes,
                      return static_cast<unsigned>((rstd::uint64_t(value) * target + max / 2) / max);
                  });
     return Ok(empty {});
+}
+
+auto deliver_planes(Buffer<Plane>       planes,
+                    Buffer<FilterPixel> colors,
+                    const Header&       header,
+                    FrameTarget&        target) -> JxlResult<empty> {
+    if (target.capture.is_some()) {
+        target.capture->planes = rstd::move(planes);
+        target.capture->colors = rstd::move(colors);
+        return Ok(empty {});
+    }
+    return write_planes(
+        planes.as_slice(), 0, 0, header, target.output, target.window, colors.as_slice());
 }
 
 auto validate_canvas(const Surface& image, const Header& header, slice<ExtraChannelInfo> extra)
@@ -187,13 +251,16 @@ auto write_float_canvas(const Surface&          image,
                         const Header&           header,
                         slice<ExtraChannelInfo> extra,
                         const OutputMapping&    mapping,
+                        const Header&           destination,
+                        OutputWindow            window,
                         FrameInfo               info,
                         SharedAllocator         output) -> JxlResult<T> {
     using Sample = typename T::Sample;
     rstd_try(validate_canvas(image, header, extra));
     const auto     channels = float_channels(header, extra);
     const auto     colors   = channels - image.extra.len();
-    const auto     size     = image.colors.len() * channels;
+    const auto     size     = usize(destination.width.to_primitive()) *
+                              usize(destination.height.to_primitive()) * channels;
     Buffer<Sample> samples(rstd::move(output));
     if (samples.try_reserve_exact(size).is_err()) return Err(Error::Allocation());
     samples.resize_with(size, [] {
@@ -210,21 +277,26 @@ auto write_float_canvas(const Surface&          image,
                  image.width,
                  image.height,
                  header,
-                 usize(header.width.to_primitive()) * channels,
+                 window,
+                 destination.width,
+                 destination.height,
+                 usize(destination.width.to_primitive()) * channels,
                  channels,
                  [&](usize i, usize dest) {
                      const auto pixel = mapping.color_at(image, header, extra, i, false);
                      for (usize c {}; c < colors; ++c) samples[dest++] = convert(pixel[c]);
                      for (const auto& plane : image.extra) samples[dest++] = convert(plane[i]);
                  });
-    return Ok(T { rstd::move(info), header.width, header.height, channels, rstd::move(samples) });
+    return Ok(T {
+        rstd::move(info), destination.width, destination.height, channels, rstd::move(samples) });
 }
 
-auto write_canvas(const Surface&          image,
+auto write_pixels(const Surface&          image,
                   const Header&           header,
                   slice<ExtraChannelInfo> extra,
                   const OutputMapping&    mapping,
-                  DecodedFrame&           output) -> JxlResult<empty> {
+                  OutputWindow            window,
+                  licolor::PixelViewMut   output) -> JxlResult<empty> {
     rstd_try(validate_canvas(image, header, extra));
     const auto      colors = header.grayscale ? usize(1) : header.is_cmyk() ? usize(4) : usize(3);
     array<float, 4> pixel {};
@@ -233,13 +305,24 @@ auto write_canvas(const Surface&          image,
                  image.width,
                  image.height,
                  header,
-                 output.pixels.view_mut(),
+                 output,
+                 window,
                  [&](usize i, usize c, unsigned target) {
                      if (c == colors)
                          return quantize(image.extra[*header.alpha_channel][i], target);
                      if (c == usize()) pixel = mapping.color_at(image, header, extra, i, true);
                      return quantize(pixel[c], target);
                  });
+    return Ok(empty {});
+}
+
+auto write_canvas(const Surface&          image,
+                  const Header&           header,
+                  slice<ExtraChannelInfo> extra,
+                  const OutputMapping&    mapping,
+                  OutputWindow            window,
+                  DecodedFrame&           output) -> JxlResult<empty> {
+    rstd_try(write_pixels(image, header, extra, mapping, window, output.pixels.view_mut()));
     for (auto& plane : output.extra_planes) {
         const auto& source = image.extra[plane.channel_index];
         write_region(0,
@@ -248,6 +331,7 @@ auto write_canvas(const Surface&          image,
                      image.height,
                      header,
                      plane.pixels.view_mut(),
+                     window,
                      [&](usize i, usize, unsigned target) {
                          return quantize(source[i], target);
                      });

@@ -154,3 +154,44 @@ TEST(JxlAnimation, ReleasesReferencesAtEndAndKeepsReturnedPixelsAlive) {
     EXPECT_EQ(budget.statistics().live_bytes, baseline);
     EXPECT_EQ(first.pixels.bytes(), rotated_pixels.subslice(0_usize, 32_usize));
 }
+
+TEST(JxlAnimation, SeeksAcrossHiddenFramesAndExposesUnblendedLayers) {
+    auto decoder = lijxl::Decoder::open(timeline).unwrap();
+    EXPECT_EQ(decoder.loop_count(), 3_u32);
+    EXPECT_EQ(decoder.info().animation->milliseconds(1_u32).unwrap(), 17_u32);
+    EXPECT_TRUE(decoder.seek_frame(1_usize).unwrap());
+    EXPECT_EQ(decoder.frame_index(), 1_usize);
+    auto last = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(last.pixels.bytes(), last_pixels);
+    EXPECT_FALSE(decoder.seek_frame(2_usize).unwrap());
+    EXPECT_TRUE(decoder.seek_frame(0_usize).unwrap());
+    EXPECT_EQ(decoder.skip_frames(9_usize).unwrap(), 2_usize);
+    decoder.rewind().unwrap();
+    auto first = decoder.next_layer().unwrap().unwrap();
+    EXPECT_EQ(first.pixels.bytes(), first_pixels);
+    auto hidden = decoder.next_layer().unwrap().unwrap();
+    EXPECT_EQ(hidden.info.name.as_slice(), "hidden"_bytes);
+    EXPECT_EQ(hidden.info.duration, 0_u32);
+    ASSERT_TRUE(hidden.info.layer.is_some());
+    EXPECT_EQ(hidden.info.layer->width, hidden.pixels.width());
+    EXPECT_EQ(decoder.frame_index(), 1_usize);
+    auto composed = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(composed.pixels.bytes(), last_pixels);
+}
+
+TEST(JxlAnimation, ReadsRawOrientationAndCroppedRotatedFrames) {
+    auto decoder = lijxl::Decoder::open(rotate, {}, {}, { .keep_orientation = true }).unwrap();
+    EXPECT_EQ(decoder.info().width, 4_u32);
+    EXPECT_EQ(decoder.info().height, 2_u32);
+    EXPECT_EQ(decoder.info().source_orientation, 6_u8);
+    auto frame = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(frame.pixels.bytes().subslice(0_usize, 4_usize),
+              rotated_pixels.subslice(4_usize, 4_usize));
+    decoder.rewind().unwrap();
+    decoder
+        .set_output({ .region     = Some(lijxl::PixelRegion { 1_u32, 0_u32, 1_u32, 4_u32 }),
+                      .downsample = 2_u32 })
+        .unwrap();
+    auto sampled = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(sampled.pixels.bytes(), "\x13\x48\x7d\xb2\x4d\x82\xb7\xec"_bytes);
+}

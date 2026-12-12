@@ -141,3 +141,16 @@ TEST(JxlFormat, ValidatesGammaLimits) {
     auto truncated = lijxl::Decoder::open(lower.subslice(usize(), usize(9)));
     EXPECT_TRUE(truncated.unwrap_err().is_UnexpectedEof());
 }
+
+TEST(JxlFormat, PreservesIntegerRoundingInPreparedRows) {
+    for (auto bytes : { gray12_alpha4, gray10_alpha8, gray8_alpha10 }) {
+        auto expected = lijxl::decode(bytes).unwrap();
+        auto decoder  = lijxl::Decoder::open_stream(rstd::io::Cursor(bytes)).unwrap();
+        ASSERT_TRUE(decoder.prepare_frame().unwrap().is_some());
+        array<u8, 12> row {};
+        for (u32 y {}; y < 2_u32; ++y) {
+            decoder.read_row(y, row.as_mut_slice()).unwrap();
+            EXPECT_EQ(row.as_slice(), expected.pixels.view().row(y).unwrap());
+        }
+    }
+}

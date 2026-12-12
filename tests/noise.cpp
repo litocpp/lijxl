@@ -69,6 +69,14 @@ TEST(JxlNoise, AdvancesSeedsForVisibleAndHiddenFrames) {
         EXPECT_EQ(frame.pixels.bytes(), expected.subslice(i * 36_usize, 36_usize));
     }
     EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    decoder.rewind().unwrap();
+    EXPECT_EQ(decoder.skip_frames(1_usize).unwrap(), 1_usize);
+    auto middle = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(middle.pixels.bytes(), expected.subslice(36_usize, 36_usize));
+    EXPECT_TRUE(decoder.seek_frame(0_usize).unwrap());
+    EXPECT_TRUE(decoder.seek_frame(2_usize).unwrap());
+    auto last = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(last.pixels.bytes(), expected.subslice(72_usize, 36_usize));
 }
 
 TEST(JxlNoise, ResetsColorCorrelationBetweenVarDctAndModular) {

@@ -313,3 +313,49 @@ TEST(JxlContainer, ExposesNestedGainImageIndependentlyOfTheMainImage) {
     auto main    = decoder.next_frame().unwrap().unwrap();
     EXPECT_EQ(nested.pixels.bytes(), main.pixels.bytes());
 }
+
+TEST(JxlContainer, StreamsOrderedAndReversedFragmentsAndRebindsBoxViews) {
+    Vec<u8> ordered;
+    ordered.extend_from_slice(header);
+    part(ordered, 0_u32, rgb.subslice(0_usize, 6_usize));
+    append(ordered, "brob"_bytes, compressed);
+    part(ordered, 0x80000001_u32, rgb.subslice(6_usize, rgb.len() - 6_usize));
+    append(ordered, "xml "_bytes, xmp);
+    auto    backwards = reversed();
+    auto    whole     = with_metadata("xml "_bytes, xmp);
+    Vec<u8> open;
+    open.extend_from_slice(header);
+    open.extend_from_slice("\x00\x00\x00\x00jxlc"_bytes);
+    open.extend_from_slice(rgb);
+    using Kind    = lijxl::EventKind;
+    auto expected = lijxl::decode(rgb).unwrap();
+    for (auto input :
+         { ordered.as_slice(), backwards.as_slice(), whole.as_slice(), open.as_slice() }) {
+        auto     decoder = lijxl::Decoder::stream().unwrap();
+        unsigned basic = 0, frames = 0;
+        for (usize i {}; i < input.len(); ++i) {
+            decoder.feed(input.subslice(i, 1_usize)).unwrap();
+            for (;;) {
+                auto event = decoder.process().unwrap();
+                if (event.kind == Kind::NeedInput) break;
+                ASSERT_FALSE(event.kind == Kind::Done);
+                if (event.kind == Kind::BasicInfo) ++basic;
+                if (event.kind == Kind::Frame) {
+                    ++frames;
+                    EXPECT_EQ(event.frame->pixels.bytes(), expected.pixels.bytes());
+                }
+            }
+        }
+        EXPECT_EQ(basic, 1u);
+        EXPECT_EQ(frames, 1u);
+        decoder.close_input().unwrap();
+        EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+        auto file = File::open(input).unwrap();
+        EXPECT_EQ(decoder.container().codestream(), rgb);
+        EXPECT_EQ(decoder.container().boxes().len(), file.boxes().len());
+        for (usize i {}; i < file.boxes().len(); ++i) {
+            EXPECT_EQ(decoder.container().boxes()[i].type, file.boxes()[i].type);
+            EXPECT_EQ(decoder.container().contents(i).unwrap(), file.contents(i).unwrap());
+        }
+    }
+}

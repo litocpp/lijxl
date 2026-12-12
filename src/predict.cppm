@@ -11,17 +11,6 @@ namespace lijxl
 {
 using Wide = rstd::int64_t;
 
-struct Plane {
-    unsigned    width {}, height {};
-    Buffer<int> samples;
-    int         hshift {}, vshift {};
-
-    auto same_layout(const Plane& other) const noexcept -> bool {
-        return width == other.width && height == other.height && hshift == other.hshift &&
-               vshift == other.vshift;
-    }
-};
-
 struct PredictorConfig {
     array<unsigned, 7> coefficients { 16u, 10u, 7u, 7u, 7u, 0u, 0u };
     array<unsigned, 4> weights { 13u, 12u, 12u, 12u };

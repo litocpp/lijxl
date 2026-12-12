@@ -305,3 +305,107 @@ TEST(Jxl, EnforcesExactEncodedSizeAndValidViews) {
                     .unwrap_err()
                     .is_Unsupported());
 }
+
+TEST(JxlStream, DeliversHeadersBeforePixelsAndRequiresEndOfInput) {
+    using Kind   = lijxl::EventKind;
+    auto decoder = lijxl::Decoder::stream({ .max_input_bytes = rgb.len() }).unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::NeedInput);
+    ASSERT_TRUE(decoder.feed(rgb.subslice(0_usize, 6_usize)).is_ok());
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    EXPECT_EQ(decoder.info().width, 3_u32);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::NeedInput);
+    ASSERT_TRUE(decoder.feed(rgb.subslice(6_usize, 6_usize)).is_ok());
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    ASSERT_TRUE(decoder.pending_frame().is_some());
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::NeedInput);
+    EXPECT_TRUE(decoder.next_frame().unwrap_err().is_InvalidState());
+    auto moved = rstd::move(decoder);
+    EXPECT_TRUE(decoder.feed({}).unwrap_err().is_InvalidState());
+    ASSERT_TRUE(moved.feed(rgb.subslice(12_usize, rgb.len() - 12_usize)).is_ok());
+    auto frame = moved.process().unwrap();
+    ASSERT_TRUE(frame.kind == Kind::Frame);
+    EXPECT_TRUE(moved.pending_frame().is_none());
+    EXPECT_EQ(frame.frame->pixels.bytes(), rgb_pixels);
+    EXPECT_TRUE(moved.process().unwrap().kind == Kind::NeedInput);
+    EXPECT_TRUE(moved.feed("a"_bytes).unwrap_err().is_LimitExceeded());
+    ASSERT_TRUE(moved.close_input().is_ok());
+    EXPECT_TRUE(moved.feed({}).unwrap_err().is_InvalidState());
+    EXPECT_TRUE(moved.close_input().unwrap_err().is_InvalidState());
+    EXPECT_TRUE(moved.process().unwrap().kind == Kind::Done);
+    EXPECT_TRUE(moved.process().unwrap().kind == Kind::Done);
+    EXPECT_EQ(moved.container().codestream(), rgb);
+}
+
+TEST(JxlStream, DistinguishesShortInputAndDataAfterTheFinalFrame) {
+    using Kind = lijxl::EventKind;
+    for (usize n {}; n < rgb.len(); ++n) {
+        auto decoder = lijxl::Decoder::stream().unwrap();
+        decoder.feed(rgb.subslice(0_usize, n)).unwrap();
+        while (decoder.process().unwrap().kind != Kind::NeedInput) {
+        }
+        decoder.close_input().unwrap();
+        EXPECT_TRUE(decoder.process().unwrap_err().is_UnexpectedEof());
+        EXPECT_TRUE(decoder.process().unwrap_err().is_InvalidState());
+    }
+    auto decoder = lijxl::Decoder::stream().unwrap();
+    decoder.feed(rgb).unwrap();
+    while (decoder.process().unwrap().kind != Kind::Frame) {
+    }
+    decoder.feed("x"_bytes).unwrap();
+    decoder.close_input().unwrap();
+    EXPECT_TRUE(decoder.process().unwrap_err().is_InvalidData());
+}
+
+TEST(JxlOutput, CropsBeforeSamplingAndOnlyChargesTheSelectedPixels) {
+    lijxl::OutputOptions options { .region =
+                                       Some(lijxl::PixelRegion { 0_u32, 1_u32, 3_u32, 1_u32 }),
+                                   .downsample = 2_u32 };
+    auto decoder = lijxl::Decoder::open(rgb, { .max_output_bytes = 6_usize }, {}, options).unwrap();
+    EXPECT_EQ(decoder.info().width, 2_u32);
+    EXPECT_EQ(decoder.info().height, 1_u32);
+    EXPECT_TRUE(decoder.set_output({}).unwrap_err().is_LimitExceeded());
+    EXPECT_TRUE(decoder.set_output({ .downsample = 0_u32 }).unwrap_err().is_InvalidData());
+    auto cropped = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(cropped.pixels.bytes(), "\x8a\xb5\xe0\x8c\xb7\xe2"_bytes);
+    EXPECT_TRUE(decoder.set_output(options).unwrap_err().is_InvalidState());
+    auto other  = lijxl::Decoder::open(rgb, {}, {}, options).unwrap();
+    auto floats = other.next_frame_f32().unwrap().unwrap();
+    EXPECT_EQ(floats.samples.len(), 6_usize);
+    for (usize i {}; i < 6_usize; ++i)
+        EXPECT_EQ((floats.samples[i] * f32(255.f)).round_ties_even().as_cast<u8>(),
+                  cropped.pixels.bytes()[i]);
+}
+
+TEST(JxlOutput, ReadsPreparedRowsAndPaddedRegionsWithoutAdvancing) {
+    auto         decoder = lijxl::Decoder::open(rgb).unwrap();
+    array<u8, 9> row {};
+    EXPECT_TRUE(decoder.read_row(0_u32, row.as_mut_slice()).unwrap_err().is_InvalidState());
+    ASSERT_TRUE(decoder.prepare_frame().unwrap().is_some());
+    decoder.read_row(1_u32, row.as_mut_slice()).unwrap();
+    EXPECT_EQ(row.as_slice(), rgb_pixels.subslice(9_usize, 9_usize));
+    decoder.read_row(0_u32, row.as_mut_slice()).unwrap();
+    EXPECT_EQ(row.as_slice(), rgb_pixels.subslice(0_usize, 9_usize));
+    array<u8, 7>          padded {};
+    licolor::PixelViewMut dest { 1_u32, 2_u32, Format::Rgb8, 4_usize, padded.as_mut_slice() };
+    ASSERT_TRUE(decoder.read_region(1_u32, 0_u32, dest).is_ok());
+    EXPECT_EQ(padded.as_slice(), "\x88\xb3\xde\x00\x0b\x36\x61"_bytes);
+    EXPECT_TRUE(decoder.read_region(3_u32, 0_u32, dest).unwrap_err().is_InvalidData());
+    EXPECT_TRUE(decoder.prepare_frame().unwrap().is_none());
+    EXPECT_TRUE(decoder.read_row(0_u32, row.as_mut_slice()).unwrap_err().is_InvalidState());
+}
+
+TEST(JxlOutput, OnlyDecodesIndependentGroupsIntersectingTheWindow) {
+    auto image = licolor::PixelBuffer::make(257_u32, 257_u32, Format::Gray8, 66049_usize).unwrap();
+    auto data  = image.view_mut().bytes;
+    for (auto v : data) v = 13_u8;
+    data[66048_usize]         = 241_u8;
+    auto                bytes = lijxl::encode(image.view()).unwrap();
+    lijxl::DecodeLimits limits { .max_working_bytes = 65536_usize };
+    EXPECT_TRUE(lijxl::decode(bytes.as_slice(), limits).unwrap_err().is_LimitExceeded());
+    limits.max_output_bytes = 1_usize;
+    lijxl::OutputOptions options { .region = Some(
+                                       lijxl::PixelRegion { 256_u32, 256_u32, 1_u32, 1_u32 }) };
+    auto decoder = lijxl::Decoder::open(bytes.as_slice(), limits, {}, options).unwrap();
+    auto cropped = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(cropped.pixels.bytes(), "\xf1"_bytes);
+}

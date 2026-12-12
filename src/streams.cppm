@@ -155,6 +155,7 @@ struct Tiles {
     Workspace&                    work;
     Option<licolor::PixelViewMut> output {};
     Buffer<Region>                regions {};
+    OutputWindow                  window {};
 
     auto decode_tile(Bits& bits, unsigned id) -> JxlResult<empty> {
         if (regions.is_empty()) return Ok(empty {});
@@ -174,7 +175,8 @@ struct Tiles {
                                 regions[usize()].left,
                                 regions[usize()].top,
                                 frame.metadata.header,
-                                *output);
+                                *output,
+                                window);
         }
         for (usize i {}; i < regions.len(); ++i) {
             const auto& region = regions[i];
@@ -205,7 +207,7 @@ struct Tiles {
         return decode_tile(bits, stream + index);
     }
 
-    auto prepare() -> JxlResult<empty> {
+    auto prepare(bool allocate = true) -> JxlResult<empty> {
         const auto& grid = frame.grid;
         for (auto c = image.first; c < image.full.channels.len(); ++c) {
             auto& p = image.full.channels[c];
@@ -214,7 +216,7 @@ struct Tiles {
             const auto dc  = rstd::min(p.hshift, p.vshift) >= 3;
             const auto dim = dc ? grid.group_dim * 8 : grid.group_dim;
             if (! (dim >> rstd::cmp::max(p.hshift, p.vshift))) return Err(Error::InvalidData());
-            if (output.is_none())
+            if (allocate && output.is_none())
                 p.samples = rstd_try(work.make<int>(usize(p.width) * usize(p.height)));
         }
         regions = rstd_try(work.reserve<Region>(image.full.channels.len() - image.first));

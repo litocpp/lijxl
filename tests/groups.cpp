@@ -112,3 +112,24 @@ TEST(JxlFilter, RejectsInvalidDcWeightsAndFilterParameters) {
     for (auto input : { zero_dc, zero_sigma, nan_sigma })
         EXPECT_TRUE(lijxl::decode(input).unwrap_err().is_InvalidData());
 }
+
+TEST(JxlGroups, ResumesModularAfterAnIntermediatePass) {
+    using Kind   = lijxl::EventKind;
+    auto decoder = lijxl::Decoder::stream().unwrap();
+    decoder.feed(split.subslice(0_usize, split.len() - 1_usize)).unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    auto partial = decoder.process().unwrap();
+    ASSERT_TRUE(partial.kind == Kind::Progression);
+    EXPECT_EQ(partial.completed_passes, 1u);
+    EXPECT_EQ(partial.total_passes, 2u);
+    EXPECT_EQ(partial.frame->pixels.width(), 257_u32);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::NeedInput);
+    decoder.feed(split.subslice(split.len() - 1_usize, 1_usize)).unwrap();
+    decoder.close_input().unwrap();
+    auto final = decoder.process().unwrap();
+    ASSERT_TRUE(final.kind == Kind::Frame);
+    auto expected = lijxl::decode(split).unwrap();
+    EXPECT_EQ(final.frame->pixels.bytes(), expected.pixels.bytes());
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+}

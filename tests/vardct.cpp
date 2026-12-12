@@ -208,3 +208,96 @@ TEST(JxlVarDct, ReportsAndAppliesBt709) {
     EXPECT_EQ(curve.decode(f64(-.5625)), f64(-.125));
     EXPECT_EQ(image.pixels.bytes(), "\x31\x64\xb4"_bytes);
 }
+
+TEST(JxlVarDct, DeliversDcPyramidBeforeTheMainFrame) {
+    using Kind   = lijxl::EventKind;
+    auto decoder = lijxl::Decoder::stream().unwrap();
+    decoder.feed(progressive.subslice(0_usize, 44_usize)).unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    auto dc = decoder.process().unwrap();
+    ASSERT_TRUE(dc.kind == Kind::Progression);
+    EXPECT_EQ(dc.dc_level, 1u);
+    EXPECT_EQ(dc.frame->pixels.width(), 2_u32);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::NeedInput);
+    decoder.feed(progressive.subslice(44_usize, progressive.len() - 44_usize)).unwrap();
+    decoder.close_input().unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    auto expected = lijxl::decode(progressive).unwrap();
+    for (;;) {
+        auto event = decoder.process().unwrap();
+        if (event.kind == Kind::Progression) continue;
+        ASSERT_TRUE(event.kind == Kind::Frame);
+        EXPECT_EQ(event.frame->pixels.bytes(), expected.pixels.bytes());
+        break;
+    }
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+}
+
+TEST(JxlVarDct, AccumulatesSpectralPassesWithoutReplayingEarlierGroups) {
+    using Kind = lijxl::EventKind;
+    // libjxl 0.13.0, progressive AC, 8x8 RGB.
+    constexpr auto input    = "\xff\x0a\x41\x06\x00\x95\x82\x11\xa2\x00\x00\x40\xc0\x01\x70\x00"
+                              "\x01\x18\x00\x0f\x15\x85\xe2\x25\x8c\xcd\xf6\xc2\x20\x21\xe1\x0c"
+                              "\x36\x2e\xca\x30\xcd\xa9\x90\x38\x6c\xa0\x00\x95\x24\x4a\x70\x63"
+                              "\xb8\x95\x24\x12\x20\xee\xf6\x5e\x00\xa4\x90\x02\x29\x70\x50\x55"
+                              "\xc5\x18\x15\x19\xa3\xa2\x00\xf3\xd4\x40\x00\x0b\xf5\x1d\x52\x58"
+                              "\x13\xf8\x4f\xe5\x0b\xa6\x22\xb3\x4f\xd9\x8f\x6b\x37\x98\xc2\x97"
+                              "\xdc\x50\x7a\xf2\x90\x74\x57\x3f\xf6\x78\x42\x01\x30\x1a\x21\xa5"
+                              "\x2e\x7f\x49\x06\x53\x38\xa2\x51\xb5\xda\x9a\xc2\x3c\xcd\xc8\xbf"
+                              "\x0a\xaa\x97\xac\x55\xaf\xf7\xa2\x93\x3c\x00\x92\x0c"_bytes;
+    auto           expected = lijxl::decode(input).unwrap();
+    auto           decoder  = lijxl::Decoder::stream().unwrap();
+    usize          offset {};
+    unsigned       passes {};
+    for (;;) {
+        auto event = decoder.process().unwrap();
+        if (event.kind == Kind::NeedInput) {
+            if (offset == input.len())
+                decoder.close_input().unwrap();
+            else
+                decoder.feed(input.subslice(offset++, 1_usize)).unwrap();
+        } else if (event.kind == Kind::Done)
+            break;
+        else if (event.kind == Kind::Progression || event.kind == Kind::Frame) {
+            EXPECT_EQ(event.completed_passes, passes);
+            EXPECT_EQ(event.total_passes, 3u);
+            if (event.kind == Kind::Progression)
+                EXPECT_TRUE(offset < input.len());
+            else
+                EXPECT_EQ(event.frame->pixels.bytes(), expected.pixels.bytes());
+            constexpr array<u8, 4> first { 133_u8, 107_u8, 68_u8, 22_u8 };
+            ASSERT_TRUE(passes < 4);
+            EXPECT_EQ(event.frame->pixels.bytes()[0_usize], first[usize(passes)]);
+            ++passes;
+        }
+    }
+    EXPECT_EQ(passes, 4u);
+    decoder.rewind().unwrap();
+    decoder.set_output({ .detail = lijxl::ProgressiveDetail::Dc }).unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    auto dc = decoder.process().unwrap();
+    ASSERT_TRUE(dc.kind == Kind::Progression);
+    EXPECT_EQ(dc.completed_passes, 0u);
+    auto final = decoder.process().unwrap();
+    ASSERT_TRUE(final.kind == Kind::Frame);
+    EXPECT_EQ(final.completed_passes, 3u);
+    EXPECT_EQ(final.frame->pixels.bytes(), expected.pixels.bytes());
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+}
+
+TEST(JxlVarDct, CanSkipIntermediateOutputsAndRewindAfterProgression) {
+    auto decoder = lijxl::Decoder::open(progressive).unwrap();
+    using Kind   = lijxl::EventKind;
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Progression);
+    decoder.rewind().unwrap();
+    decoder.set_output({ .detail = lijxl::ProgressiveDetail::Frames }).unwrap();
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::BasicInfo);
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::FrameHeader);
+    auto final = decoder.process().unwrap();
+    ASSERT_TRUE(final.kind == Kind::Frame);
+    auto expected = lijxl::decode(progressive).unwrap();
+    EXPECT_EQ(final.frame->pixels.bytes(), expected.pixels.bytes());
+    EXPECT_TRUE(decoder.process().unwrap().kind == Kind::Done);
+}

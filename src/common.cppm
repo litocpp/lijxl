@@ -312,9 +312,11 @@ struct Chroma {
     auto     height(unsigned size) const -> unsigned { return ((size - 1) >> vshift) + 1; }
 };
 
-struct Blend {
-    unsigned mode {}, source {}, alpha {};
-    bool     clamp {};
+using Blend = BlendInfo;
+
+struct OutputWindow {
+    unsigned x {}, y {}, step { 1 };
+    bool     raw {};
 };
 
 struct Patch {
@@ -342,6 +344,22 @@ struct NoiseParams {
     array<float, 8> lut {};
 };
 
+struct Plane {
+    unsigned    width {}, height {};
+    Buffer<int> samples;
+    int         hshift {}, vshift {};
+
+    auto same_layout(const Plane& other) const noexcept -> bool {
+        return width == other.width && height == other.height && hshift == other.hshift &&
+               vshift == other.vshift;
+    }
+};
+
+struct NativePixels {
+    Buffer<Plane>       planes;
+    Buffer<FilterPixel> colors;
+};
+
 struct FrameTarget {
     Buffer<Spline>                splines;
     float                         base_x {}, base_b { 1 };
@@ -355,26 +373,46 @@ struct FrameTarget {
     Surface                       rendered {};
     Surface                       pending_reference {};
     bool                          direct {};
+    OutputWindow                  window {};
+    Option<NativePixels>          capture {};
+};
+
+struct Section {
+    usize offset, size;
+};
+
+struct Sections {
+    Buffer<Section>  spans;
+    slice<u8>        bytes {};
+    usize            total {};
+    array<usize, 12> required {};
+
+    auto len() const -> usize { return spans.len(); }
+    auto operator[](usize id) const -> slice<u8> {
+        const auto span = spans[id];
+        return bytes.subslice(span.offset, span.size);
+    }
 };
 
 struct Frame {
-    Chroma            chroma {};
-    unsigned          upsampling_shift {}, output_width {}, output_height {};
-    int               x0 {}, y0 {};
-    Blend             blend {};
-    Buffer<Blend>     extra_blend;
-    Buffer<unsigned>  extra_shifts;
-    bool              patches {}, splines {}, noise {}, reference_only {}, save_before {};
-    unsigned          save_as {};
-    FrameInfo         info {};
-    Metadata          metadata;
-    unsigned          dc_level {};
-    bool              use_dc {};
-    GroupGrid         grid {};
-    bool              modular {}, skip_smoothing {}, ycbcr {};
-    float             x_multiplier { 1 }, b_multiplier { 1 };
-    LoopFilter        filter;
-    Buffer<slice<u8>> sections;
+    Chroma           chroma {};
+    unsigned         upsampling_shift {}, output_width {}, output_height {};
+    int              x0 {}, y0 {};
+    Blend            blend {};
+    Buffer<Blend>    extra_blend;
+    Buffer<unsigned> extra_shifts;
+    bool             patches {}, splines {}, noise {}, reference_only {}, save_before {};
+    unsigned         save_as {};
+    FrameInfo        info {};
+    Metadata         metadata;
+    unsigned         dc_level {};
+    bool             use_dc {};
+    GroupGrid        grid {};
+    bool             modular {}, skip_smoothing {}, ycbcr {};
+    float            x_multiplier { 1 }, b_multiplier { 1 };
+    LoopFilter       filter;
+    Sections         sections;
+    bool             skip_progressive {};
 
     auto color_planes() const -> unsigned {
         return metadata.header.grayscale && ! metadata.xyb && ! ycbcr ? 1u : 3u;
@@ -407,8 +445,7 @@ auto read_color_encoding(Bits& bits, Header& header) -> JxlResult<empty>;
 auto encode_color_encoding(const GainMapColor& color, usize limit, SharedAllocator allocator)
     -> JxlResult<EncodedImage>;
 auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResult<ParsedMetadata>;
-auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
+auto read_sections(Bits& bits, const GroupGrid& grid, Workspace& work) -> JxlResult<Sections>;
+auto read_frame_header(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
     -> JxlResult<Frame>;
-auto decode_vardct(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
-auto decode_modular(const Frame&, FrameTarget&, Workspace&) -> JxlResult<empty>;
 } // namespace lijxl

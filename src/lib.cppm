@@ -54,6 +54,8 @@ struct Animation {
     u32  ticks_per_second_numerator {}, ticks_per_second_denominator {};
     u32  loops {}; // Zero repeats indefinitely.
     bool have_timecodes {};
+
+    auto milliseconds(u32 ticks) const noexcept -> JxlResult<u32>;
 };
 
 enum class ExtraChannelType
@@ -81,10 +83,27 @@ struct ExtraChannelInfo {
     auto pixel_format() const noexcept -> licolor::PixelFormat;
 };
 
+struct BlendInfo {
+    // JPEG XL blend modes 0..4 are replace, add, blend, multiply-add and multiply.
+    unsigned mode {}, source {}, alpha {};
+    bool     clamp {};
+};
+
+struct LayerInfo {
+    // Signed origin and dimensions in the unrotated canvas.
+    int                                           x {}, y {};
+    u32                                           width {}, height {};
+    BlendInfo                                     blend {};
+    unsigned                                      save_as {};
+    bool                                          save_before_color {};
+    ::alloc::vec::Vec<BlendInfo, SharedAllocator> extra_blend;
+};
+
 struct FrameInfo {
     u32                                    duration {}, timecode {};
     bool                                   is_last { true };
     ::alloc::vec::Vec<u8, SharedAllocator> name;
+    Option<LayerInfo>                      layer {};
 };
 
 struct ExtraPlane {
@@ -135,7 +154,7 @@ struct ColorDescription {
 };
 
 struct Header {
-    // Dimensions match the displayed pixels after applying source_orientation.
+    // Dimensions follow the selected output window and orientation.
     u32              width {}, height {};
     u8               bits_per_sample { 8 };
     bool             grayscale {}, alpha {};
@@ -157,7 +176,14 @@ struct Header {
     Option<usize>            black_channel {};
     bool                     black_is_wide {};
     Option<ColorDescription> output_color {};
+    bool                     orientation_applied { true };
 
+    auto is_srgb() const noexcept {
+        const auto color = pixel_color();
+        return transfer_function == TransferFunction::Srgb &&
+               color.white_point == licolor::Chromaticity::d65() &&
+               (grayscale || color.primaries == ColorDescription::srgb_primaries);
+    }
     auto is_cmyk() const noexcept -> bool { return uses_original_color && black_channel.is_some(); }
     auto interleaved_extra() const noexcept -> Option<usize> {
         return is_cmyk() ? black_channel : alpha_channel;
@@ -171,9 +197,11 @@ struct Header {
         return color;
     }
 
-    auto coded_width() const noexcept -> u32 { return source_orientation > u8(4) ? height : width; }
+    auto coded_width() const noexcept -> u32 {
+        return orientation_applied && source_orientation > u8(4) ? height : width;
+    }
     auto coded_height() const noexcept -> u32 {
-        return source_orientation > u8(4) ? width : height;
+        return orientation_applied && source_orientation > u8(4) ? width : height;
     }
 
     // Integer output uses 16 bits if any interleaved component is floating point or wider than 8 bits.
@@ -199,6 +227,49 @@ struct Image {
     auto pixel_icc() const& noexcept [[clang::lifetimebound]] -> Option<licolor::icc::ProfileView>;
     auto pixel_icc() const&& -> Option<licolor::icc::ProfileView> = delete;
     auto color_encoding(SharedAllocator allocator = {}) const -> JxlResult<licolor::ColorEncoding>;
+};
+
+struct PixelRegion {
+    u32 x {}, y {}, width {}, height {};
+};
+
+enum class ProgressiveDetail
+{
+    Frames,
+    Dc,
+    Passes
+};
+
+struct OutputOptions {
+    // Crop in the selected orientation, then sample from the top left at this interval.
+    Option<PixelRegion> region {};
+    u32                 downsample { 1 };
+    bool                keep_orientation {};
+    // Interleaved alpha and black are always retained. Float frames keep all channels.
+    bool extra_planes { true };
+    // Controls process() only. Previews and separate DC frames use their own dimensions.
+    bool              preview_events { true };
+    ProgressiveDetail detail { ProgressiveDetail::Passes };
+};
+
+enum class EventKind
+{
+    NeedInput,
+    BasicInfo,
+    Preview,
+    FrameHeader,
+    Progression,
+    Frame,
+    Done
+};
+
+struct DecodeEvent {
+    EventKind kind;
+    // Preview, Progression and Frame own independent output buffers.
+    Option<DecodedFrame> frame {};
+    usize                frame_index {};
+    // Progression with zero completed passes is a DC image. Nonzero dc_level means a separate reduced frame.
+    unsigned completed_passes {}, total_passes {}, dc_level {};
 };
 
 struct DecodeLimits {
@@ -289,9 +360,11 @@ class Container {
     Option<Storage> state_;
     Container() noexcept;
     explicit Container(Storage state) noexcept;
-    static auto
-    prepare(slice<u8> input, EncodedImage storage, DecodeLimits limits, SharedAllocator working)
-        -> JxlResult<Container>;
+    static auto prepare(slice<u8>       input,
+                        EncodedImage    storage,
+                        DecodeLimits    limits,
+                        SharedAllocator working,
+                        bool            streaming = false) -> JxlResult<Container>;
 
 public:
     Container(const Container&)                    = delete;
@@ -354,6 +427,11 @@ class Decoder {
     using Storage = Box<DecoderState, SharedAllocator>;
     Option<Storage> state_;
     explicit Decoder(Storage state) noexcept;
+    static auto make(Container file, OutputOptions options) -> JxlResult<Decoder>;
+    static auto pull(Box<dyn<rstd::io::Read>, SharedAllocator> input,
+                     DecodeLimits                              limits,
+                     SharedAllocator                           working,
+                     OutputOptions                             options) -> JxlResult<Decoder>;
 
 public:
     Decoder(const Decoder&)                    = delete;
@@ -363,18 +441,48 @@ public:
     ~Decoder();
 
     // Keep the input alive and unchanged until the decoder is consumed.
-    static auto open(slice<u8> input, DecodeLimits limits = {}, SharedAllocator working = {})
-        -> JxlResult<Decoder>;
+    static auto open(slice<u8>       input,
+                     DecodeLimits    limits  = {},
+                     SharedAllocator working = {},
+                     OutputOptions   options = {}) -> JxlResult<Decoder>;
+    static auto open(Container file, OutputOptions options = {}) -> JxlResult<Decoder>;
 
-    static auto open(Container file) -> JxlResult<Decoder>;
+    // feed copies and retains input up to max_input_bytes. Close once, then drain to Done.
+    static auto stream(DecodeLimits    limits  = {},
+                       SharedAllocator working = {},
+                       OutputOptions   options = {}) -> JxlResult<Decoder>;
+    auto        feed(slice<u8> bytes) & -> JxlResult<empty>;
+    auto        close_input() & -> JxlResult<empty>;
+    // Push decoders expose info from BasicInfo onward. A final Frame can precede input validation.
+    // Drain to Done to validate the tail and access the complete container.
+    auto process(SharedAllocator output = {}) & -> JxlResult<DecodeEvent>;
+    // Valid between FrameHeader and the next Frame or rewind.
+    auto pending_frame() const& noexcept [[clang::lifetimebound]] -> Option<ref<FrameInfo>>;
+    // Valid between FrameHeader and the next Frame or rewind.
+    auto pending_frame() const&& -> Option<ref<FrameInfo>> = delete;
+
+    // Pull only enough input to open the image, retaining the reader for subsequent frames.
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open_stream(Reader          reader,
+                            DecodeLimits    limits  = {},
+                            SharedAllocator working = {},
+                            OutputOptions   options = {}) -> JxlResult<Decoder> {
+        auto input = Box<dyn<rstd::io::Read>, SharedAllocator>::try_make_in(working.clone(),
+                                                                            rstd::move(reader));
+        if (input.is_err()) return Err(Error::Allocation());
+        return pull(input.unwrap(), limits, rstd::move(working), options);
+    }
 
     template<typename Reader>
         requires rstd::Impled<Reader, rstd::io::Read>
-    static auto open_reader(Reader reader, DecodeLimits limits = {}, SharedAllocator working = {})
-        -> JxlResult<Decoder> {
+    static auto open_reader(Reader          reader,
+                            DecodeLimits    limits  = {},
+                            SharedAllocator working = {},
+                            OutputOptions   options = {}) -> JxlResult<Decoder> {
         auto file = Container::open_reader(rstd::move(reader), limits, rstd::move(working));
         if (file.is_err()) return Err(file.unwrap_err());
-        return open(file.unwrap());
+        return open(file.unwrap(), options);
     }
 
     auto container() const& noexcept [[clang::lifetimebound]] -> const Container&;
@@ -399,9 +507,25 @@ public:
     auto extra_channels() const& noexcept [[clang::lifetimebound]] -> slice<ExtraChannelInfo>;
     auto extra_channels() const&& -> slice<ExtraChannelInfo> = delete;
 
-    // Returns the oriented preview once. Reading the main image skips an unread preview.
+    // Select before the first frame. Independent Modular tiles outside the window may be skipped.
+    auto set_output(OutputOptions options) & -> JxlResult<empty>;
+    auto frame_index() const noexcept -> usize;
+    auto loop_count() const noexcept -> u32;
+    auto skip_frames(usize count) & -> JxlResult<usize>;
+    // Restore the initial frame position and reference slots while retaining output settings.
+    auto rewind() & -> JxlResult<empty>;
+    // Zero-based visible frame. False means the requested frame is past the end.
+    auto seek_frame(usize index) & -> JxlResult<bool>;
+    // Unblended regular frames, including zero-duration layers, at full size in coded orientation.
+    auto next_layer(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
+    // Hold a rendered canvas until the next advance. Read any row or block without a pixel copy of the full canvas.
+    auto prepare_frame() & -> JxlResult<Option<FrameInfo>>;
+    auto read_region(u32 x, u32 y, licolor::PixelViewMut output) const& -> JxlResult<empty>;
+    auto read_row(u32 y, mut_ref<u8[]> output) const& -> JxlResult<empty>;
+
+    // Returns the preview once. Reading the main image skips an unread preview.
     auto preview(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
-    // Returns an owned, oriented canvas. None marks the end of one playthrough.
+    // Returns an owned canvas in the selected orientation. None marks the end of one playthrough.
     // A frame error stops decoding. Metadata stays available until the decoder is consumed.
     auto next_frame(SharedAllocator output = {}) & -> JxlResult<Option<DecodedFrame>>;
     // Advances the same timeline as next_frame and preserves the source alpha association.

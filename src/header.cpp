@@ -237,25 +237,37 @@ auto read_section_ids(Bits& bits, unsigned count, Workspace& work) -> JxlResult<
     return Ok(rstd::move(ids));
 }
 
-auto read_sections(Bits& bits, unsigned count, Workspace& work) -> JxlResult<Buffer<slice<u8>>> {
+} // namespace
+
+auto read_sections(Bits& bits, const GroupGrid& grid, Workspace& work) -> JxlResult<Sections> {
+    const auto count    = grid.section_count();
     const auto permuted = rstd_try(bits.read(1));
     if (bits.remaining() < usize(12 * count)) return Err(Error::UnexpectedEof());
     Option<Buffer<unsigned>> ids;
     if (permuted) ids = Some(rstd_try(read_section_ids(bits, count, work)));
     rstd_try(bits.align());
-    auto sizes = rstd_try(work.make<unsigned>(usize(count)));
-    for (auto& size : sizes) {
-        size = rstd_try(bits.field(section_fields));
+    Sections   table { rstd_try(work.make<Section>(usize(count))) };
+    const auto first  = grid.first_group();
+    const auto groups = grid.groups_x * grid.groups_y;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto id   = ids.is_some() ? (*ids)[usize(i)] : i;
+        const auto size = usize(rstd_try(bits.field(section_fields)));
+        if (size > usize::MAX - table.total) return Err(Error::LimitExceeded());
+        table.spans[usize(id)] = { table.total, size };
+        table.total += size;
+        // DC needs the global and DC groups. The first AC pass also needs the AC global section.
+        const auto pass = id < first ? unsigned(id == first - 1) : 1u + (id - first) / groups;
+        table.required[usize(pass)] = table.total;
     }
     rstd_try(bits.align());
-    auto sections = rstd_try(work.make<slice<u8>>(usize(count)));
-    for (usize i {}; i < sizes.len(); ++i) {
-        const auto id = ids.is_some() ? usize((*ids)[i]) : i;
-        sections[id]  = rstd_try(bits.take_bytes(usize(sizes[i])));
-    }
-    return Ok(rstd::move(sections));
+    for (unsigned i = 1; i <= grid.passes.count; ++i)
+        table.required[usize(i)] =
+            rstd::cmp::max(table.required[usize(i)], table.required[usize(i - 1)]);
+    return Ok(rstd::move(table));
 }
 
+namespace
+{
 auto read_passes(Bits& bits) -> JxlResult<Passes> {
     Passes passes;
     passes.count = rstd_try(bits.field({ 0, 1 }, { 0, 2 }, { 0, 3 }, { 3, 4 }));
@@ -415,7 +427,9 @@ auto read_sampling(Bits& bits, Frame& frame, Workspace& work) -> JxlResult<empty
     return Ok(empty {});
 }
 
-auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
+} // namespace
+
+auto read_frame_header(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
     -> JxlResult<Frame> {
     Frame frame;
     frame.metadata      = metadata;
@@ -429,9 +443,10 @@ auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work, bo
     }
     const auto type = rstd_try(bits.read(2));
     if (preview && type != 0) return Err(Error::InvalidData());
-    frame.reference_only = type == 2;
-    frame.modular        = rstd_try(bits.read(1)) != 0;
-    const auto flags     = rstd_try(read_varint(bits));
+    frame.reference_only   = type == 2;
+    frame.skip_progressive = type == 3;
+    frame.modular          = rstd_try(bits.read(1)) != 0;
+    const auto flags       = rstd_try(read_varint(bits));
     if (flags & ~rstd::uint64_t(128 | 32 | 16 | 2 | 1)) return Err(Error::Unsupported());
     frame.noise   = (flags & 1) != 0;
     frame.splines = (flags & 16) != 0;
@@ -475,7 +490,6 @@ auto read_frame_fields(Bits& bits, const Metadata& metadata, Workspace& work, bo
     rstd_try(skip_extensions(bits));
     return Ok(rstd::move(frame));
 }
-} // namespace
 
 auto Header::transfer_curve() const -> Option<licolor::TransferCurve> {
     using Curve = licolor::TransferCurve;
@@ -602,10 +616,4 @@ auto read_metadata(Bits& bits, Workspace& work, usize max_icc_bytes) -> JxlResul
     return Ok(rstd::move(parsed));
 }
 
-auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work, bool preview)
-    -> JxlResult<Frame> {
-    auto frame     = rstd_try(read_frame_fields(bits, metadata, work, preview));
-    frame.sections = rstd_try(read_sections(bits, frame.grid.section_count(), work));
-    return Ok(rstd::move(frame));
-}
 } // namespace lijxl
