@@ -105,7 +105,6 @@ struct HFPass {
         return Ok(rstd::move(pass));
     }
 
-private:
     static void natural(Strategy strategy, mut_ref<Index[]> order) {
         const auto w     = rstd::cmp::max(strategy.width(), strategy.height());
         const auto h     = rstd::min(strategy.width(), strategy.height());
@@ -126,6 +125,7 @@ private:
         }
     }
 
+private:
     auto read_orders(Bits& bits, unsigned strategies, Workspace& work) -> JxlResult<empty> {
         const auto custom = rstd_try(bits.field({ 0, 0x5f }, { 0, 0x13 }, { 0, 0 }, { 13, 0 }));
         unsigned   used   = 0;

@@ -388,6 +388,7 @@ class Quantization {
         return Ok(empty {});
     }
 
+public:
     static auto adjust(int sample, float bias, float numerator) -> float {
         if (! sample) return 0;
         if (sample == 1) return bias;
@@ -396,12 +397,20 @@ class Quantization {
         return value - numerator / value;
     }
 
-public:
     array<float, 3> dc {};
     float           scale {};
 
-    static auto read_dc(Bits& bits) -> JxlResult<array<float, 3>> {
-        array<float, 3> weights { 1.0f / 4096, 1.0f / 512, 1.0f / 256 };
+    static constexpr array<float, 3> default_dc { 1.0f / 4096, 1.0f / 512, 1.0f / 256 };
+    static constexpr Fields          global_fields { Field { 11, 1 },
+                                                     Field { 11, 2049 },
+                                                     Field { 12, 4097 },
+                                                     Field { 16, 8193 } };
+    static constexpr Fields          dc_fields { Field { 0, 16 },
+                                                 Field { 5, 1 },
+                                                 Field { 8, 1 },
+                                                 Field { 16, 1 } };
+    static auto                      read_dc(Bits& bits) -> JxlResult<array<float, 3>> {
+        auto weights = default_dc;
         if (! rstd_try(bits.read(1))) {
             for (auto& value : weights) {
                 value = rstd_try(bits.read_f16()) / 128.0f;
@@ -412,9 +421,8 @@ public:
     }
 
     static auto read(Bits& bits, array<float, 3> weights) -> JxlResult<Quantization> {
-        const auto global =
-            rstd_try(bits.field({ 11, 1 }, { 11, 2049 }, { 12, 4097 }, { 16, 8193 }));
-        const auto   quant_dc = rstd_try(bits.field({ 0, 16 }, { 5, 1 }, { 8, 1 }, { 16, 1 }));
+        const auto   global   = rstd_try(bits.field(global_fields));
+        const auto   quant_dc = rstd_try(bits.field(dc_fields));
         Quantization result;
         result.scale         = static_cast<float>(global) / 65536.0f;
         result.inverse_scale = 1.0f / result.scale;

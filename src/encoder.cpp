@@ -11,6 +11,13 @@ using namespace rstd::literals;
 
 namespace lijxl
 {
+auto distance_from_quality(f32 quality) -> JxlResult<f32> {
+    const auto q = quality.to_primitive();
+    if (! (q >= 0 && q <= 100)) return Err(Error::InvalidData());
+    if (q == 100) return Ok(f32());
+    return Ok(f32(q >= 30 ? 0.1f + (100 - q) * 0.09f : (53.0f / 3000 * q - 1.15f) * q + 25));
+}
+
 namespace
 {
 auto write_color(auto& bits, const ColorDescription& color, bool grayscale) -> JxlResult<empty> {
@@ -153,14 +160,80 @@ auto write_icc(auto& bits, slice<u8> bytes) -> JxlResult<empty> {
 }
 
 struct Layout {
-    u32                 width, height;
-    EncoderFormat       format;
-    Option<Animation>   animation;
-    Option<PreviewInfo> preview;
-    unsigned            extras;
-    bool                wide;
-    unsigned            alpha_mask {};
+    u32                    width, height;
+    EncoderFormat          format;
+    Option<Animation>      animation;
+    Option<PreviewInfo>    preview;
+    unsigned               extras;
+    bool                   wide;
+    unsigned               alpha_mask {};
+    Option<VarDctSettings> vardct {};
 };
+
+auto configure_vardct(const EncoderConfig& config, const VarDctOptions& params, Layout& layout)
+    -> JxlResult<empty> {
+    if (unsigned(params.distance.is_some()) + unsigned(params.quality.is_some()) +
+                unsigned(params.target_bytes.is_some()) >
+            1 ||
+        params.effort < VarDctEffort::Fast || params.effort > VarDctEffort::Best ||
+        params.progressive < ProgressiveMode::None ||
+        params.progressive > ProgressiveMode::Quantized || params.epf_iters > 3)
+        return Err(Error::InvalidData());
+    VarDctSettings settings;
+    settings.target    = params.target_bytes.is_some();
+    settings.gaborish  = params.gaborish;
+    settings.epf_iters = params.epf_iters;
+    settings.effort    = params.effort;
+    for (usize i {}; i < params.noise.len(); ++i) {
+        const auto value = params.noise[i].to_primitive();
+        if (! (value >= 0 && value < 1)) return Err(Error::InvalidData());
+        settings.noise[i] = static_cast<unsigned>(value * 1024);
+    }
+    const auto d = params.quality.is_some()
+                       ? rstd_try(distance_from_quality(*params.quality)).to_primitive()
+                   : params.distance.is_some() ? params.distance->to_primitive()
+                                               : 1.0f;
+    if (! (d >= 0 && d <= 25)) return Err(Error::InvalidData());
+    if (! d) {
+        if (settings.gaborish || settings.epf_iters || settings.has_noise() ||
+            params.progressive != ProgressiveMode::None)
+            return Err(Error::InvalidData());
+        return Ok(empty {});
+    }
+    settings.distance = rstd::cmp::max(0.05f, d);
+    if (settings.effort != VarDctEffort::Fast) {
+        settings.x_scale = 3 + unsigned(d > 2.5f) + unsigned(d > 5.5f) + unsigned(d > 9.5f);
+        settings.b_scale = 4;
+    }
+    const auto& color = config.color;
+    settings.linear   = color.transfer_function == TransferFunction::Linear;
+    if ((! settings.linear && color.transfer_function != TransferFunction::Srgb) ||
+        color.white_point != licolor::Chromaticity::d65() ||
+        color.primaries != ColorDescription::srgb_primaries || config.icc.is_some() ||
+        config.format.integer_format().is_none() ||
+        (settings.target && (config.animation.is_some() || config.preview.is_some())))
+        return Err(Error::Unsupported());
+    auto& passes = settings.passes;
+    if (params.progressive == ProgressiveMode::Spectral) {
+        passes.count    = 3;
+        passes.by_shift = { 2u, 1u, 0u };
+    } else if (params.progressive == ProgressiveMode::Quantized) {
+        passes.count           = 2;
+        passes.shifts[usize()] = 1;
+        passes.by_shift        = { 1u, 0u, 0u };
+    }
+    layout.vardct = Some(settings);
+    return Ok(empty {});
+}
+
+void write_passes(auto& bits, const Passes& passes) {
+    bits.write(2, passes.count - 1);
+    if (passes.count == 1) return;
+    bits.write(2, passes.count - 1);
+    for (unsigned i = 0; i + 1 < passes.count; ++i) bits.write(2, passes.shifts[usize(i)]);
+    for (unsigned i = passes.count - 1; i; --i) bits.write(2, i);
+    for (unsigned i = passes.count - 1; i; --i) bits.write(2, passes.by_shift[usize(i)]);
+}
 
 auto write_header(auto& bits, const EncoderConfig& config, const Layout& layout)
     -> JxlResult<empty> {
@@ -212,7 +285,7 @@ auto write_header(auto& bits, const EncoderConfig& config, const Layout& layout)
         rstd_try(write_extra(bits, implicit));
     }
     for (const auto& extra : config.extra_channels) rstd_try(write_extra(bits, extra));
-    bits.write(1, 0);
+    bits.write(1, layout.vardct.is_some());
     auto color = config.color;
     if (config.icc.is_some()) color.transfer_function = TransferFunction::Icc;
     rstd_try(write_color(bits, color, gray));
@@ -271,17 +344,27 @@ auto write_frame_header(auto&               bits,
         return Err(Error::InvalidData());
     bits.write(1, 0);
     bits.write(2, ref ? 2 : 0);
-    bits.write(1, 1);
-    if (f.patches.is_empty())
-        bits.write(2, 0);
-    else {
-        bits.write(2, 1);
-        bits.write(4, 1);
+    const auto& vd = layout.vardct;
+    bits.write(1, vd.is_none());
+    if (vd.is_some()) {
+        bits.write(2, 2);
+        bits.write(8, 128 + unsigned(vd->has_noise()) - 17); // Skip adaptive DC smoothing.
+    } else {
+        if (f.patches.is_empty())
+            bits.write(2, 0);
+        else {
+            bits.write(2, 1);
+            bits.write(4, 1);
+        }
+        bits.write(1, 0); // YCbCr.
     }
-    bits.write(1, 0); // YCbCr.
     for (unsigned i = 0; i <= layout.extras; ++i) bits.write(2, 0);
-    bits.write(2, 1); // 256-pixel groups.
-    if (! ref) bits.write(2, 0);
+    if (vd.is_some()) {
+        bits.write(3, vd->x_scale);
+        bits.write(3, vd->b_scale);
+    } else
+        bits.write(2, 1); // 256-pixel groups.
+    if (! ref) write_passes(bits, vd.is_some() ? vd->passes : Passes {});
     bits.write(1, crop);
     if (crop) {
         if (! ref) {
@@ -311,7 +394,13 @@ auto write_frame_header(auto&               bits,
     else if (f.save_before_color)
         return Err(Error::InvalidData());
     rstd_try(write_name(bits, f.name));
-    bits.write(4, 0); // Gaborish and EPF disabled.
+    bits.write(1, 0);
+    const bool gab = vd.is_some() && vd->gaborish;
+    bits.write(1, gab);
+    if (gab) bits.write(1, 0);
+    const auto epf = vd.is_some() ? vd->epf_iters : 0u;
+    bits.write(2, epf);
+    if (epf) bits.write(3, 0);
     bits.write(4, 0); // Filter and frame extensions.
     bits.write(1, 0); // Ordered sections.
     return Ok(empty {});
@@ -457,6 +546,14 @@ struct EncoderState {
             return Err(Error::LimitExceeded());
         rstd_try(
             validate_references(frame, pixels.width.to_primitive(), pixels.height.to_primitive()));
+        auto vd = layout.vardct;
+        if (vd.is_some()) {
+            if (! pixels.patches.is_empty()) return Err(Error::Unsupported());
+            if (vd->target && (! frames.is_empty() || frame.save_as || frame.reference_only ||
+                               frame.save_before_color))
+                return Err(Error::InvalidState());
+            if (frame.reference_only) vd->passes = Passes {};
+        }
         const auto header = [&](bool final) {
             return encode_bits(
                 [&](auto& bits) {
@@ -485,9 +582,17 @@ struct EncoderState {
             preamble              = file;
             preamble.first_header = final->as_slice();
         }
-        usize      offset {};
-        auto       body   = rstd_try(encode_modular(
-            pixels, options.effort, available, work, allocator.clone(), preamble, offset));
+        usize offset {};
+        auto  body = vd.is_some()
+                         ? rstd_try(encode_vardct(
+                               pixels, *vd, available, work, allocator.clone(), preamble, offset))
+                         : rstd_try(encode_modular(pixels,
+                                                   options.effort,
+                                                   available,
+                                                   work,
+                                                   allocator.clone(),
+                                                   preamble,
+                                                   offset));
         const auto length = body.len() - offset;
         rstd_try(file.size(stream_size + head_size + length, limit));
         if (regular.len() > usize::MAX - stream_size - length) return Err(Error::LimitExceeded());
@@ -554,7 +659,13 @@ auto Encoder::create(const EncoderConfig& config, EncodeOptions options, SharedA
                         count,
                         pixel.bytes_per_sample > usize(1),
                         unsigned(pixel.has_alpha) };
-    bool       level10 =
+    if (options.vardct.is_some()) {
+        rstd_try(configure_vardct(config, *options.vardct, layout));
+        if (options.vardct->target_bytes.is_some())
+            options.max_output_bytes =
+                rstd::min(options.max_output_bytes, *options.vardct->target_bytes);
+    }
+    bool level10 =
         black || width > (1u << 18) || height > (1u << 18) || area > (1u << 28) || count > 4;
     if (config.icc.is_some()) {
         const auto size = config.icc->bytes().len();
@@ -619,6 +730,8 @@ auto Encoder::create(const EncoderConfig& config, EncodeOptions options, SharedA
 auto Encoder::add_box(slice<u8> type, slice<u8> payload) & -> JxlResult<empty> {
     if (state_.is_none()) return Err(Error::InvalidState());
     auto& s = **state_;
+    if (s.layout.vardct.is_some() && s.layout.vardct->target && ! s.frames.is_empty())
+        return Err(Error::InvalidState());
     rstd_try(validate_metadata_box(type, payload));
     const auto header = box_header_size(payload.len());
     if (payload.len() > usize::MAX - header - s.boxes.len()) return Err(Error::LimitExceeded());

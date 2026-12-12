@@ -1,4 +1,4 @@
-module lijxl:inverse;
+module lijxl:dct_transform;
 import lijxl;
 import :common;
 import :dct;
@@ -7,7 +7,7 @@ using namespace rstd::prelude;
 
 namespace lijxl
 {
-class InverseDct {
+class DctTransform {
     unsigned          strategies_ {};
     array<float, 256> rotations_ {};
     array<float, 64>  resampling_ {};
@@ -367,9 +367,9 @@ class InverseDct {
     }
 
 public:
-    static auto make(unsigned used_strategies, Workspace&) -> JxlResult<InverseDct> {
+    static auto make(unsigned used_strategies, Workspace&) -> JxlResult<DctTransform> {
         if (used_strategies >> Strategy::count) return Err(Error::InvalidData());
-        InverseDct result;
+        DctTransform result;
         result.strategies_ = used_strategies;
         unsigned maximum   = 1;
         for (unsigned i = 0; i < Strategy::count; ++i) {
@@ -396,6 +396,34 @@ public:
             }
         }
         return Ok(rstd::move(result));
+    }
+
+    // DCT8 and DCT16 use the first 1 or 4 zigzag slots for spatial DC samples.
+    void forward_square(unsigned side, mut_ref<float[]> pixels, mut_ref<float[]> out) const {
+        lines<true>(
+            side,
+            side,
+            [&](unsigned x, unsigned y) {
+                return pixels[usize(y * side + x)];
+            },
+            [&](unsigned x, unsigned y, float value) {
+                pixels[usize(y * side + x)] = value;
+            });
+        lines<true>(
+            side,
+            side,
+            [&](unsigned y, unsigned x) {
+                return pixels[usize(y * side + x)];
+            },
+            [&](unsigned y, unsigned x, float value) {
+                out[index(side, side, x, y)] = value;
+            });
+        if (side == 16) {
+            const auto f  = resampling_[usize(3)];
+            const auto dc = expand(
+                out[usize()], out[usize(1)] / f, out[usize(16)] / f, out[usize(17)] / (f * f));
+            for (unsigned i = 0; i < 4; ++i) out[usize((i / 2) * 16 + i % 2)] = dc[usize(i)];
+        }
     }
 
     auto transform(Strategy         strategy,

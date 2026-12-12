@@ -47,6 +47,12 @@ struct DctBlock {
 struct BlockRect {
     unsigned left, top, width, height;
 
+    static auto group(unsigned width, unsigned height, unsigned i, unsigned size) -> BlockRect {
+        const auto columns = (width + size - 1) / size;
+        const auto x = i % columns * size, y = i / columns * size;
+        return BlockRect { x, y, rstd::min(size, width - x), rstd::min(size, height - y) };
+    }
+
     auto plane(unsigned shift = 0) const -> Plane {
         const auto round = (1u << shift) - 1;
         return Plane { (width + round) >> shift,
@@ -98,9 +104,7 @@ struct LowFrequency {
     auto index(unsigned x, unsigned y) const -> usize { return usize(y) * usize(width) + usize(x); }
 
     auto group(unsigned i, unsigned size) const -> BlockRect {
-        const auto columns = (width + size - 1) / size;
-        const auto x = i % columns * size, y = i / columns * size;
-        return BlockRect { x, y, rstd::min(size, width - x), rstd::min(size, height - y) };
+        return BlockRect::group(width, height, i, size);
     }
 
     auto read_dc(Bits&                         bits,

@@ -454,11 +454,8 @@ auto read_frame_header(Bits& bits, const Metadata& metadata, Workspace& work, bo
     if (frame.modular) {
         dim = 128u << rstd_try(bits.read(2));
     } else if (metadata.xyb) {
-        auto multiplier = [](unsigned v) {
-            return f32(0.8f).powf(f32(static_cast<float>(v) - 2.0f)).to_primitive();
-        };
-        frame.x_multiplier = multiplier(rstd_try(bits.read(3)));
-        frame.b_multiplier = multiplier(rstd_try(bits.read(3)));
+        frame.x_multiplier = quant_matrix_multiplier(rstd_try(bits.read(3)));
+        frame.b_multiplier = quant_matrix_multiplier(rstd_try(bits.read(3)));
     }
     Passes passes;
     if (! frame.reference_only) passes = rstd_try(read_passes(bits));

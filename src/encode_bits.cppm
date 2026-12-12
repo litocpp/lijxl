@@ -143,10 +143,12 @@ void emit_uint(auto& bits, const Prefix& prefix, unsigned value, unsigned base =
     bits.write(len + low, prefix.codes[index] | (rstd::uint64_t(value) << len));
 }
 
-void write_single_code(auto& bits, const Prefix& code) {
+void write_single_code(auto& bits, const Prefix& code, bool multiple_contexts = true) {
     bits.write(1, 0); // No LZ77.
-    bits.write(1, 1);
-    bits.write(2, 0); // One cluster.
+    if (multiple_contexts) {
+        bits.write(1, 1);
+        bits.write(2, 0); // One cluster.
+    }
     bits.write(1, 1);
     bits.write(4, 0);
     write_alphabet(bits, code.alphabet);
@@ -177,6 +179,55 @@ struct FilePrefix {
     }
 };
 
+auto frame_writer(rstd::uint64_t  bytes,
+                  usize           limit,
+                  SharedAllocator allocator,
+                  FilePrefix      prefix,
+                  usize&          offset) -> JxlResult<BitWriter> {
+    if (bytes > limit.to_primitive()) return Err(Error::LimitExceeded());
+    BitWriter  writer { EncodedImage(rstd::move(allocator)) };
+    const auto head   = prefix.metadata.len() + prefix.first_header.len();
+    const auto stream = head + usize(bytes);
+    const auto total  = rstd_try(prefix.size(stream, head + limit));
+    if (writer.bytes.try_reserve_exact(total).is_err()) return Err(Error::Allocation());
+    prefix.write(writer.bytes, stream);
+    offset = writer.bytes.len();
+    return Ok(rstd::move(writer));
+}
+
+struct Samples {
+    licolor::PixelView view;
+    unsigned           stride, bytes;
+    bool               inverted;
+
+    static auto from(licolor::PixelView v) -> Samples {
+        const auto l = licolor::pixel_layout(v.format);
+        return { v,
+                 static_cast<unsigned>(licolor::pixel_bytes(v.format).to_primitive()),
+                 static_cast<unsigned>(l.bytes_per_sample.to_primitive()),
+                 v.format == licolor::PixelFormat::Cmyk8 ||
+                     v.format == licolor::PixelFormat::Cmyk16 };
+    }
+    auto offset(unsigned x, unsigned y) const -> usize {
+        return usize(y) * view.stride + usize(x) * usize(stride);
+    }
+    auto read(usize at, unsigned c) const -> int {
+        const auto p = at + usize(c * bytes);
+        int        v = view.bytes[p].to_primitive();
+        if (bytes == 2) v = v * 256 + view.bytes[p + usize(1)].to_primitive();
+        return inverted ? (bytes == 1 ? 255 : 65535) - v : v;
+    }
+    auto rgb(usize at, unsigned transform) const -> array<int, 3> {
+        const int r = read(at, 0), g = read(at, 1), b = read(at, 2);
+        if (transform == 10) return { g, b - g, r - g };
+        if (transform == 6) {
+            const int co = r - b, mid = b + (co >> 1), cg = g - mid;
+            return { mid + (cg >> 1), co, cg };
+        }
+        return { r, g, b };
+    }
+};
+
 struct ChannelLayout {
     licolor::PixelFormat format;
     unsigned             shift;
@@ -192,6 +243,29 @@ struct RasterInput {
     slice<f32>                single {};
     slice<u16>                half {};
 };
+struct VarDctSettings {
+    float              distance {};
+    VarDctEffort       effort {};
+    Passes             passes {};
+    unsigned           x_scale { 2 }, b_scale { 2 };
+    bool               target {}, linear {}, gaborish {};
+    unsigned           epf_iters {};
+    array<unsigned, 8> noise {};
+
+    auto has_noise() const -> bool {
+        for (auto value : noise)
+            if (value) return true;
+        return false;
+    }
+};
+auto encode_vardct(const RasterInput&    input,
+                   const VarDctSettings& settings,
+                   usize                 limit,
+                   Workspace&            work,
+                   SharedAllocator       allocator,
+                   FilePrefix            prefix,
+                   usize&                offset) -> JxlResult<EncodedImage>;
+
 auto encode_modular(const RasterInput& input,
                     LosslessEffort     effort,
                     usize              limit,

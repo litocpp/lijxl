@@ -424,6 +424,10 @@ struct Sections {
     }
 };
 
+auto quant_matrix_multiplier(unsigned v) -> float {
+    return f32(0.8f).powf(f32(static_cast<float>(v) - 2.0f)).to_primitive();
+}
+
 struct Frame {
     Chroma           chroma {};
     unsigned         upsampling_shift {}, output_width {}, output_height {};

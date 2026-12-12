@@ -7,7 +7,7 @@ import :progress;
 import :planes;
 import :dct;
 import :hf;
-import :inverse;
+import :dct_transform;
 import :lf;
 import :predict;
 import :quant;
@@ -25,7 +25,7 @@ struct Reconstruction {
     const LowFrequency&  low;
     const Quantization&  quant;
     const BlockContexts& contexts;
-    InverseDct           inverse;
+    DctTransform         inverse;
     Buffer<int>          scratch;
     Buffer<int>&         accumulated;
     unsigned             first_pass;
@@ -182,7 +182,7 @@ auto decode_groups(Bits&        bits,
                            low,
                            quant,
                            contexts,
-                           rstd_try(InverseDct::make(low.strategies, work)),
+                           rstd_try(DctTransform::make(low.strategies, work)),
                            rstd_try(work.make<int>(usize(3 * low.max_size))),
                            state.coefficients,
                            state.completed,

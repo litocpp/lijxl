@@ -12,39 +12,6 @@ namespace
 constexpr unsigned tile_dim     = 256;
 constexpr unsigned run_symbol   = 33;
 constexpr unsigned max_contexts = 4;
-using Format                    = licolor::PixelFormat;
-struct Samples {
-    licolor::PixelView view;
-    unsigned           stride, bytes;
-    bool               inverted;
-
-    static auto from(licolor::PixelView v) -> Samples {
-        const auto l = licolor::pixel_layout(v.format);
-        return { v,
-                 static_cast<unsigned>(licolor::pixel_bytes(v.format).to_primitive()),
-                 static_cast<unsigned>(l.bytes_per_sample.to_primitive()),
-                 v.format == Format::Cmyk8 || v.format == Format::Cmyk16 };
-    }
-    auto offset(unsigned x, unsigned y) const -> usize {
-        return usize(y) * view.stride + usize(x) * usize(stride);
-    }
-    auto read(usize at, unsigned c) const -> int {
-        const auto p = at + usize(c * bytes);
-        int        v = view.bytes[p].to_primitive();
-        if (bytes == 2) v = v * 256 + view.bytes[p + usize(1)].to_primitive();
-        return inverted ? (bytes == 1 ? 255 : 65535) - v : v;
-    }
-    auto rgb(usize at, unsigned transform) const -> array<int, 3> {
-        const int r = read(at, 0), g = read(at, 1), b = read(at, 2);
-        if (transform == 10) return { g, b - g, r - g };
-        if (transform == 6) {
-            const int co = r - b, mid = b + (co >> 1), cg = g - mid;
-            return { mid + (cg >> 1), co, cg };
-        }
-        return { r, g, b };
-    }
-};
-
 struct ColorTable {
     array<unsigned, 256> colors {};
     array<unsigned, 512> slots {};
@@ -586,14 +553,7 @@ auto encode_modular(const RasterInput& input,
     auto         selected = rstd_try(choose(input, effort, grid, work));
     const auto   bytes    = selected.bytes;
     const Raster raster { input, selected.strategy, grid, Samples::from(input.pixels) };
-    if (bytes > limit.to_primitive()) return Err(Error::LimitExceeded());
-    BitWriter  writer { EncodedImage(rstd::move(allocator)) };
-    const auto head   = prefix.metadata.len() + prefix.first_header.len();
-    const auto stream = head + usize(bytes);
-    const auto total  = rstd_try(prefix.size(stream, head + limit));
-    if (writer.bytes.try_reserve_exact(total).is_err()) return Err(Error::Allocation());
-    prefix.write(writer.bytes, stream);
-    offset = writer.bytes.len();
+    auto writer = rstd_try(frame_writer(bytes, limit, rstd::move(allocator), prefix, offset));
     raster.write(writer, selected.model, selected.sizes.as_slice());
     return Ok(rstd::move(writer.bytes));
 }

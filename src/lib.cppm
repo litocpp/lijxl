@@ -549,6 +549,34 @@ enum class LosslessEffort
     Best
 };
 
+enum class VarDctEffort
+{
+    Fast,
+    Balanced,
+    Best
+};
+enum class ProgressiveMode
+{
+    None,
+    Spectral, // Three AC passes in expanding frequency bands.
+    Quantized // Two AC passes with one refinement bit.
+};
+
+struct VarDctOptions {
+    // Choose at most one. The default distance is 1. Zero distance or quality 100 selects lossless.
+    Option<f32> quality {};  // 0..100
+    Option<f32> distance {}; // 0..25. Positive values below 0.05 use 0.05.
+    // Single still image, including container and metadata. Add all boxes before the frame.
+    Option<usize>   target_bytes {};
+    VarDctEffort    effort { VarDctEffort::Balanced };
+    ProgressiveMode progressive { ProgressiveMode::None };
+    bool            gaborish {};
+    unsigned        epf_iters {}; // 0..3
+    array<f32, 8>   noise {};     // XYB strengths in [0, 1), quantized to steps of 1/1024.
+};
+
+auto distance_from_quality(f32 quality) -> JxlResult<f32>;
+
 struct EncodeOptions {
     // Level 10 and metadata boxes force a container.
     bool           container = false;
@@ -557,6 +585,8 @@ struct EncodeOptions {
     // Encoder scratch and packet index. Compressed frames count toward max_output_bytes.
     usize max_working_bytes { 256 * 1024 * 1024 };
     usize max_frames { 65536 }; // Includes preview and reference-only frames.
+    // Integer gray/RGB in sRGB or linear sRGB. Alpha and extra planes remain lossless.
+    Option<VarDctOptions> vardct {};
 };
 
 enum class FloatFormat
@@ -663,7 +693,7 @@ public:
     auto finish() & -> JxlResult<EncodedImage>;
 };
 
-// Encodes one lossless Modular image from 8- or 16-bit samples with the sRGB transfer function.
+// Encodes 8- or 16-bit sRGB samples. The default is lossless Modular.
 auto encode(licolor::PixelView input, EncodeOptions options = {}, SharedAllocator allocator = {})
     -> JxlResult<EncodedImage>;
 } // namespace lijxl
