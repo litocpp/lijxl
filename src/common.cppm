@@ -1,0 +1,178 @@
+module;
+#include <rstd/macro.hpp>
+module lijxl:common;
+import lijxl;
+
+using namespace rstd::prelude;
+
+namespace lijxl
+{
+using rstd::alloc::SharedAllocator;
+using namespace rstd::literals;
+
+constexpr auto                container_signature  = "\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"_bytes;
+constexpr auto                codestream_signature = "\xff\x0a"_bytes;
+constexpr array<unsigned, 18> code_length_order { 1u, 2u, 3u, 4u,  0u,  5u,  17u, 6u,  16u,
+                                                  7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u };
+
+template<typename T>
+auto clamped_gradient(T left, T top, T northwest) noexcept -> T {
+    const auto gradient = left + top - northwest;
+    return rstd::cmp::max(rstd::cmp::min(left, top),
+                          rstd::cmp::min(rstd::cmp::max(left, top), gradient));
+}
+
+template<typename T>
+using Buffer = ::alloc::vec::Vec<T, SharedAllocator>;
+
+class Workspace {
+    using Budget = rstd::alloc::BudgetAllocator<SharedAllocator>;
+    Budget          budget_;
+    SharedAllocator allocator_;
+
+    Workspace(Budget budget, SharedAllocator allocator)
+        : budget_(rstd::move(budget)), allocator_(rstd::move(allocator)) {}
+
+public:
+    static auto create(usize limit, SharedAllocator upstream) -> JxlResult<Workspace> {
+        auto budget = Budget::try_make_in(upstream.clone(), limit, upstream.clone());
+        if (budget.is_err()) return Err(Error::Allocation());
+        auto allocator = SharedAllocator::try_make_in(rstd::move(upstream), budget->clone());
+        if (allocator.is_err()) return Err(Error::Allocation());
+        return Ok(Workspace(budget.unwrap(), allocator.unwrap()));
+    }
+
+    template<typename T>
+    auto grow(Buffer<T>& values, usize additional) -> JxlResult<empty> {
+        if (additional <= values.capacity() - values.len()) return Ok(empty {});
+        const auto stats     = budget_.statistics();
+        const auto available = (stats.limit - stats.live_bytes) / usize(sizeof(T));
+        if (additional > available || values.len() > available - additional)
+            return Err(Error::LimitExceeded());
+        if (values.try_reserve_exact(additional).is_err()) return Err(Error::Allocation());
+        return Ok(empty {});
+    }
+
+    template<typename T>
+    auto reserve(usize count) -> JxlResult<Buffer<T>> {
+        Buffer<T> values(allocator_.clone());
+        rstd_try(grow(values, count));
+        return Ok(rstd::move(values));
+    }
+
+    template<typename T>
+    auto make(usize count) -> JxlResult<Buffer<T>> {
+        auto values = rstd_try(reserve<T>(count));
+        values.resize_with(count, [] {
+            return T {};
+        });
+        return Ok(rstd::move(values));
+    }
+};
+
+struct Field {
+    unsigned bits, offset;
+};
+
+using Fields = array<Field, 4>;
+constexpr Fields dimension_fields { Field { 9, 1 },
+                                    Field { 13, 1 },
+                                    Field { 18, 1 },
+                                    Field { 30, 1 } };
+constexpr Fields section_fields { Field { 10, 0 },
+                                  Field { 14, 1024 },
+                                  Field { 22, 17408 },
+                                  Field { 30, 4211712 } };
+
+class Bits {
+    slice<u8> bytes_;
+    usize     bit_ {};
+
+public:
+    explicit Bits(slice<u8> bytes): bytes_(bytes) {}
+    auto position() const noexcept -> usize { return bit_; }
+    auto remaining() const noexcept -> usize { return bytes_.len() * usize(8) - bit_; }
+
+    auto read(unsigned count) -> JxlResult<unsigned> {
+        if (count > 32) return Err(Error::InvalidData());
+        if (usize(count) > remaining()) return Err(Error::UnexpectedEof());
+        unsigned value  = 0;
+        unsigned filled = 0;
+        while (filled < count) {
+            const unsigned offset = static_cast<unsigned>(bit_.to_primitive() % 8);
+            const unsigned take   = rstd::min(8u - offset, count - filled);
+            const unsigned byte   = bytes_[bit_ / usize(8)].to_primitive();
+            value |= ((byte >> offset) & ((1u << take) - 1)) << filled;
+            bit_ += usize(take);
+            filled += take;
+        }
+        return Ok(value);
+    }
+
+    auto field(Field a, Field b, Field c, Field d) -> JxlResult<unsigned> {
+        return field(Fields { a, b, c, d });
+    }
+
+    auto field(const Fields& fields) -> JxlResult<unsigned> {
+        const auto selected = fields[usize(rstd_try(read(2)))];
+        const auto extra    = rstd_try(read(selected.bits));
+        if (extra > ~0u - selected.offset) return Err(Error::InvalidData());
+        return Ok(selected.offset + extra);
+    }
+
+    auto align() -> JxlResult<empty> {
+        const unsigned padding = static_cast<unsigned>((8 - bit_.to_primitive() % 8) % 8);
+        if (rstd_try(read(padding)) != 0) return Err(Error::InvalidData());
+        return Ok(empty {});
+    }
+
+    auto skip(usize count) -> JxlResult<empty> {
+        if (count > remaining()) return Err(Error::UnexpectedEof());
+        bit_ += count;
+        return Ok(empty {});
+    }
+
+    auto take_bytes(usize count) -> JxlResult<slice<u8>> {
+        if (bit_ % usize(8) != usize()) return Err(Error::InvalidData());
+        if (count > remaining() / usize(8)) return Err(Error::UnexpectedEof());
+        const auto start = bit_ / usize(8);
+        bit_ += count * usize(8);
+        return Ok(bytes_.subslice(start, count));
+    }
+};
+
+struct Metadata {
+    Header header;
+    bool   xyb {};
+};
+
+struct GroupGrid {
+    unsigned group_dim, groups_x, groups_y, dc_groups;
+
+    static auto make(const Header& header, unsigned dim) -> JxlResult<GroupGrid> {
+        const auto x  = (header.width.to_primitive() - 1) / dim + 1;
+        const auto y  = (header.height.to_primitive() - 1) / dim + 1;
+        const auto dc = rstd::uint64_t((x + 7) / 8) * ((y + 7) / 8);
+        if (2 + dc + rstd::uint64_t(x) * y > 65536) return Err(Error::LimitExceeded());
+        return Ok(GroupGrid { dim, x, y, static_cast<unsigned>(dc) });
+    }
+
+    auto first_group() const noexcept -> unsigned {
+        return groups_x * groups_y == 1 ? 0 : 2 + dc_groups;
+    }
+
+    auto section_count() const noexcept -> unsigned { return first_group() + groups_x * groups_y; }
+};
+
+struct Frame {
+    GroupGrid         grid;
+    Buffer<slice<u8>> sections;
+};
+
+auto read_metadata(Bits& bits) -> JxlResult<Metadata>;
+auto read_frame(Bits& bits, const Metadata& metadata, Workspace& work) -> JxlResult<Frame>;
+auto decode_modular(const Frame&          frame,
+                    const Header&         header,
+                    licolor::PixelViewMut output,
+                    Workspace&            work) -> JxlResult<empty>;
+} // namespace lijxl

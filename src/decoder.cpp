@@ -1,0 +1,214 @@
+module;
+#include <rstd/macro.hpp>
+module lijxl;
+import :common;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+namespace lijxl
+{
+namespace
+{
+auto starts_with(slice<u8> bytes, slice<u8> prefix) noexcept -> bool {
+    return bytes.len() >= prefix.len() && bytes.subslice(usize(), prefix.len()) == prefix;
+}
+
+auto be32(slice<u8> bytes) -> unsigned {
+    return u32::from_be_bytes(
+               { bytes[usize(0)], bytes[usize(1)], bytes[usize(2)], bytes[usize(3)] })
+        .to_primitive();
+}
+
+struct ContainerBox {
+    slice<u8> type;
+    slice<u8> payload;
+};
+
+auto next_box(slice<u8>& bytes) -> JxlResult<ContainerBox> {
+    if (bytes.len() < usize(8)) return Err(Error::UnexpectedEof());
+    const auto     type = bytes.subslice(usize(4), usize(4));
+    rstd::uint64_t size = be32(bytes);
+    usize          start(8);
+    if (size == 1) {
+        if (bytes.len() < usize(16)) return Err(Error::UnexpectedEof());
+        size  = (rstd::uint64_t(be32(bytes.subslice(usize(8), usize(4)))) << 32) |
+                be32(bytes.subslice(usize(12), usize(4)));
+        start = usize(16);
+    } else if (size == 0) {
+        size = bytes.len().to_primitive();
+    }
+    if (size < start.to_primitive()) return Err(Error::InvalidData());
+    if (size > bytes.len().to_primitive()) return Err(Error::UnexpectedEof());
+    const auto length  = usize(static_cast<rstd::size_t>(size));
+    const auto payload = bytes.subslice(start, length - start);
+    bytes              = bytes.subslice(length, bytes.len() - length);
+    return Ok(ContainerBox { type, payload });
+}
+
+auto extract_codestream(slice<u8> input, Workspace& work, Buffer<u8>& joined)
+    -> JxlResult<slice<u8>> {
+    if (starts_with(input, codestream_signature)) return Ok(input);
+    if (! starts_with(input, container_signature)) {
+        if (starts_with(container_signature, input) || starts_with(codestream_signature, input))
+            return Err(Error::UnexpectedEof());
+        return Err(Error::InvalidData());
+    }
+    auto bytes = input.subslice(container_signature.len(), input.len() - container_signature.len());
+    const auto file_type = rstd_try(next_box(bytes));
+    const auto brands    = file_type.payload;
+    if (file_type.type != "ftyp"_bytes || brands.len() < usize(12) ||
+        brands.len() % usize(4) != usize() || ! starts_with(brands, "jxl "_bytes))
+        return Err(Error::InvalidData());
+    const auto version = be32(brands.subslice(usize(4), usize(4)));
+    if (version > 1) return Err(Error::Unsupported());
+    bool compatible = false;
+    for (usize i(8); i < brands.len(); i += usize(4))
+        compatible |= brands.subslice(i, usize(4)) == "jxl "_bytes;
+    if (! compatible) return Err(Error::InvalidData());
+
+    bool      complete  = false;
+    bool      first_box = true;
+    unsigned  next_part = 0;
+    slice<u8> stream;
+    while (! bytes.is_empty()) {
+        const auto box = rstd_try(next_box(bytes));
+        if (box.type == "ftyp"_bytes || box.type == "JXL "_bytes) return Err(Error::InvalidData());
+        if (box.type == "jxll"_bytes) {
+            if (! first_box || box.payload.len() != usize(1)) return Err(Error::InvalidData());
+            const auto level = box.payload[usize()];
+            if (level != u8(5) && level != u8(10)) return Err(Error::Unsupported());
+        }
+        first_box = false;
+        if (box.type == "jxlc"_bytes) {
+            if (complete || next_part != 0) return Err(Error::InvalidData());
+            stream   = box.payload;
+            complete = true;
+        } else if (box.type == "jxlp"_bytes) {
+            if (complete || box.payload.len() < usize(4)) return Err(Error::InvalidData());
+            const auto marker = be32(box.payload);
+            const auto index  = marker & 0x7fffffffu;
+            if (index != next_part) {
+                if (index > next_part && version == 1) return Err(Error::Unsupported());
+                return Err(Error::InvalidData());
+            }
+            ++next_part;
+            complete        = (marker >> 31) != 0;
+            const auto part = box.payload.subslice(usize(4), box.payload.len() - usize(4));
+            if (next_part == 1 && complete) {
+                stream = part;
+                continue;
+            }
+            if (next_part == 1) joined = rstd_try(work.reserve<u8>(part.len()));
+            if (part.len() > joined.capacity() - joined.len()) {
+                const auto desired = rstd::cmp::max(
+                    joined.len() + part.len(),
+                    rstd::min(input.len(), joined.capacity().saturating_mul(usize(2))));
+                rstd_try(work.grow(joined, desired - joined.len()));
+            }
+            joined.extend_from_slice(part);
+        }
+    }
+    if (! complete) return Err(Error::UnexpectedEof());
+    if (next_part > 1) return Ok(joined.as_slice());
+    return Ok(stream);
+}
+} // namespace
+
+auto matches_signature(slice<u8> bytes) noexcept -> bool {
+    return starts_with(bytes, codestream_signature) || starts_with(bytes, container_signature);
+}
+
+auto Header::pixel_format() const noexcept -> licolor::PixelFormat {
+    using Format = licolor::PixelFormat;
+    if (bits_per_sample == u8(16)) {
+        if (grayscale) return alpha ? Format::GrayAlpha16 : Format::Gray16;
+        return alpha ? Format::Rgba16 : Format::Rgb16;
+    }
+    if (grayscale) return alpha ? Format::GrayAlpha8 : Format::Gray8;
+    return alpha ? Format::Rgba8 : Format::Rgb8;
+}
+
+struct DecoderState {
+    Workspace  work;
+    Buffer<u8> input;
+    Buffer<u8> joined;
+    Bits       bits;
+    Metadata   metadata;
+    usize      max_output_bytes;
+};
+
+Decoder::Decoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
+}
+Decoder::Decoder(Decoder&& other) noexcept: state_(other.state_.take()) {
+}
+auto Decoder::operator=(Decoder&& other) noexcept -> Decoder& {
+    if (this != &other) state_ = other.state_.take();
+    return *this;
+}
+Decoder::~Decoder() = default;
+
+auto Decoder::prepare(slice<u8>       input,
+                      Buffer<u8>      storage,
+                      DecodeLimits    limits,
+                      SharedAllocator working) -> JxlResult<Decoder> {
+    if (! storage.is_empty()) input = storage.as_slice();
+    if (input.len() > limits.max_input_bytes || input.len() > usize::MAX / usize(8))
+        return Err(Error::LimitExceeded());
+    auto        work = rstd_try(Workspace::create(limits.max_working_bytes, working.clone()));
+    Buffer<u8>  joined;
+    Bits        bits(rstd_try(extract_codestream(input, work, joined)));
+    const auto  metadata = rstd_try(read_metadata(bits));
+    const auto& header   = metadata.header;
+    const auto  pixels   = limits.max_output_bytes / licolor::pixel_bytes(header.pixel_format());
+    if (usize(header.width.to_primitive()) > pixels / usize(header.height.to_primitive()))
+        return Err(Error::LimitExceeded());
+    auto state = Storage::try_make_in(rstd::move(working),
+                                      DecoderState { rstd::move(work),
+                                                     rstd::move(storage),
+                                                     rstd::move(joined),
+                                                     bits,
+                                                     metadata,
+                                                     limits.max_output_bytes });
+    if (state.is_err()) return Err(Error::Allocation());
+    return Ok(Decoder(state.unwrap()));
+}
+
+auto Decoder::open(slice<u8> input, DecodeLimits limits, SharedAllocator working)
+    -> JxlResult<Decoder> {
+    return prepare(input, {}, limits, rstd::move(working));
+}
+
+auto Decoder::info() const& noexcept -> const Header& {
+    static constexpr Header empty_header {};
+    return state_.is_some() ? (*state_)->metadata.header : empty_header;
+}
+
+auto Decoder::decode(SharedAllocator output) && -> JxlResult<Image> {
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto       state  = state_.take().unwrap();
+    const auto header = state->metadata.header;
+    const auto frame  = rstd_try(read_frame(state->bits, state->metadata, state->work));
+    if (state->bits.remaining() != usize()) return Err(Error::InvalidData());
+    auto storage = licolor::PixelBuffer::make(header.width,
+                                              header.height,
+                                              header.pixel_format(),
+                                              state->max_output_bytes,
+                                              rstd::move(output));
+    if (storage.is_err()) {
+        switch (storage.unwrap_err()) {
+        case licolor::PixelError::Allocation: return Err(Error::Allocation());
+        case licolor::PixelError::LimitExceeded: return Err(Error::LimitExceeded());
+        default: return Err(Error::InvalidData());
+        }
+    }
+    auto pixels = storage.unwrap();
+    rstd_try(decode_modular(frame, header, pixels.view_mut(), state->work));
+    return Ok(Image { header, rstd::move(pixels) });
+}
+
+auto decode(slice<u8> input, DecodeLimits limits, SharedAllocator allocator) -> JxlResult<Image> {
+    auto decoder = rstd_try(Decoder::open(input, limits, allocator.clone()));
+    return rstd::move(decoder).decode(rstd::move(allocator));
+}
+} // namespace lijxl

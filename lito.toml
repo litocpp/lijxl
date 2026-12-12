@@ -1,0 +1,31 @@
+[package]
+name = "lijxl"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "lijxl"
+module = "lijxl"
+archive = "lijxl"
+sources = [
+  "src/lib.cppm", "src/common.cppm", "src/entropy.cppm", "src/predict.cppm",
+  "src/decoder.cpp", "src/header.cpp", "src/modular.cpp", "src/encoder.cpp",
+]
+
+[[test]]
+name = "lijxl-tests"
+sources = ["tests/main.cpp", "tests/jxl.cpp"]
+
+[profile.base]
+safety = true
+exceptions = false
+rtti = false
+
+[dependencies]
+rstd-std = { version = "0.1.18", pub = true }
+licolor = { version = "0.1.1", pub = true }
+licompto = { version = "0.1.2" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.18" }

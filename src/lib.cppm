@@ -1,0 +1,161 @@
+module;
+#include <rstd/enum.hpp>
+export module lijxl;
+export import rstd;
+export import licolor;
+
+using namespace rstd::prelude;
+
+namespace lijxl
+{
+struct DecoderState;
+using rstd::alloc::SharedAllocator;
+} // namespace lijxl
+
+export namespace lijxl
+{
+class Error {
+    RSTD_ENUM(Error,
+              (InvalidData),
+              (UnexpectedEof),
+              (Unsupported),
+              (LimitExceeded),
+              (Allocation),
+              (InvalidState),
+              (Io, (rstd::io::Error cause;)))
+};
+
+template<typename T>
+using JxlResult = Result<T, Error>;
+
+struct Header {
+    u32  width {}, height {};
+    u8   bits_per_sample { 8 };
+    bool grayscale {}, alpha {};
+
+    auto pixel_format() const noexcept -> licolor::PixelFormat;
+};
+
+struct Image {
+    Header               header;
+    licolor::PixelBuffer pixels;
+};
+
+struct DecodeLimits {
+    usize max_input_bytes { 256 * 1024 * 1024 };
+    usize max_output_bytes { 256 * 1024 * 1024 };
+    usize max_working_bytes { 256 * 1024 * 1024 };
+};
+
+auto matches_signature(slice<u8> bytes) noexcept -> bool;
+
+class Decoder {
+    using Storage = Box<DecoderState, SharedAllocator>;
+    Option<Storage> state_;
+    explicit Decoder(Storage state) noexcept;
+    static auto prepare(slice<u8>                              input,
+                        ::alloc::vec::Vec<u8, SharedAllocator> storage,
+                        DecodeLimits                           limits,
+                        SharedAllocator                        working) -> JxlResult<Decoder>;
+
+public:
+    Decoder(const Decoder&)                    = delete;
+    auto operator=(const Decoder&) -> Decoder& = delete;
+    Decoder(Decoder&&) noexcept;
+    auto operator=(Decoder&&) noexcept -> Decoder&;
+    ~Decoder();
+
+    // Keep the input alive and unchanged until the decoder is consumed.
+    static auto open(slice<u8> input, DecodeLimits limits = {}, SharedAllocator working = {})
+        -> JxlResult<Decoder>;
+
+    // Reads through EOF. The retained input is charged against max_input_bytes.
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open_reader(Reader reader, DecodeLimits limits = {}, SharedAllocator working = {})
+        -> JxlResult<Decoder> {
+        ::alloc::vec::Vec<u8, SharedAllocator> storage(working.clone());
+        auto read = rstd::io::read_to_end_limited(reader, storage, limits.max_input_bytes);
+        if (read.is_err()) {
+            auto cause = read.unwrap_err();
+            using rstd::io::ErrorKind;
+            if (cause.kind() == ErrorKind { ErrorKind::FileTooLarge })
+                return Err(Error::LimitExceeded());
+            if (cause.kind() == ErrorKind { ErrorKind::OutOfMemory })
+                return Err(Error::Allocation());
+            return Err(Error::Io(rstd::move(cause)));
+        }
+        return prepare({}, rstd::move(storage), limits, rstd::move(working));
+    }
+
+    auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
+    auto info() const&& -> const Header& = delete;
+    auto decode(SharedAllocator output = {}) && -> JxlResult<Image>;
+};
+
+auto decode(slice<u8> input, DecodeLimits limits = {}, SharedAllocator allocator = {})
+    -> JxlResult<Image>;
+
+struct EncodeOptions {
+    // Force a container even for Level 5. Level 10 always includes a jxll box.
+    bool  container = false;
+    usize max_output_bytes { 256 * 1024 * 1024 };
+};
+
+using EncodedImage = ::alloc::vec::Vec<u8, SharedAllocator>;
+
+// Encodes a single lossless Modular image. Samples follow the PixelView byte order.
+auto encode(licolor::PixelView input, EncodeOptions options = {}, SharedAllocator allocator = {})
+    -> JxlResult<EncodedImage>;
+} // namespace lijxl
+
+export namespace rstd
+{
+template<>
+struct Impl<fmt::Display, lijxl::Error> : ImplBase<lijxl::Error> {
+    auto fmt(fmt::Formatter& f) const -> bool {
+        using namespace rstd::literals;
+        auto write = [&](ref<str> label) {
+            return f.write_fmt(fmt::Arguments::make("JPEG XL error: {}", label));
+        };
+        RSTD_MATCH(this->self()) {
+            RSTD_CASE(InvalidData) {
+                return write("invalid data"_str);
+            }
+            RSTD_CASE(UnexpectedEof) {
+                return write("unexpected end of input"_str);
+            }
+            RSTD_CASE(Unsupported) {
+                return write("unsupported feature"_str);
+            }
+            RSTD_CASE(LimitExceeded) {
+                return write("resource limit exceeded"_str);
+            }
+            RSTD_CASE(Allocation) {
+                return write("allocation failed"_str);
+            }
+            RSTD_CASE(InvalidState) {
+                return write("invalid decoder state"_str);
+            }
+            RSTD_CASE(Io, cause) {
+                return write("I/O failed"_str) && f.write_fmt(fmt::Arguments::make(": {}", cause));
+            }
+        }
+        return false;
+    }
+};
+
+template<>
+struct Impl<fmt::Debug, lijxl::Error> : Impl<fmt::Display, lijxl::Error> {};
+template<>
+struct Impl<error::Error, lijxl::Error> : DefaultInImpl<error::Error, lijxl::Error> {
+    auto source() const noexcept -> Option<error::ErrorRef> {
+        RSTD_MATCH(this->self()) {
+            RSTD_CASE(Io, cause) {
+                return Some(dyn<error::Error>::from_ref(cause));
+            }
+        default: return None();
+        }
+    }
+};
+} // namespace rstd
