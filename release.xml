@@ -1,0 +1,9 @@
+<release version="0.1.0" date="2026-12-13">
+  <description>
+    <ul>
+      <li>Decode JPEG XL images and animations with incremental input, progressive updates and region output.</li>
+      <li>Encode lossless and VarDCT images with quality and progressive pass controls.</li>
+      <li>Read JPEG XL containers and collect Exif, XMP and gain map metadata.</li>
+    </ul>
+  </description>
+</release>
